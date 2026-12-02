@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 import '../models/group_ride.dart';
 import '../models/vehicle_type.dart';
 import '../services/group_crypto_service.dart';
+import '../services/group_https_relay_service.dart';
 import '../services/group_mqtt_service.dart';
 import '../services/location_service.dart';
 
@@ -30,7 +31,10 @@ class SeparationWarning {
 /// - Runs anti-separation watchdog & handles 1-tap SOS/Fuel/Rest/Wait alerts.
 class GroupRideProvider with ChangeNotifier {
   final GroupMqttService _mqtt = GroupMqttService();
+  final GroupHttpsRelayService _httpsRelay = GroupHttpsRelayService();
   final LocationService _locationService = LocationService();
+
+  bool _useCustomMqtt = false;
 
   String _myMemberId = const Uuid().v4();
   String _myDisplayName = 'Phượt thủ';
@@ -59,11 +63,7 @@ class GroupRideProvider with ChangeNotifier {
   List<SeparationWarning> _separationWarnings = [];
   final Map<String, DateTime> _lastSeparationBuzzAt = {};
 
-  StreamSubscription<GroupMember>? _memberSub;
-  StreamSubscription<String>? _memberLeftSub;
-  StreamSubscription<GroupAlert>? _alertSub;
-  StreamSubscription<GroupRoomConfig>? _cfgSub;
-  StreamSubscription<bool>? _connSub;
+  final List<StreamSubscription<dynamic>> _transportSubs = [];
   StreamSubscription<Position>? _standaloneGpsSub;
   Timer? _watchdogTimer;
 
@@ -79,7 +79,7 @@ class GroupRideProvider with ChangeNotifier {
   double get separationAlertMeters => _separationAlertMeters;
   String? get lastError => _lastError;
   String? get hostName => _hostName;
-  String get activeBrokerHost => _mqtt.activeHost;
+  String get activeBrokerHost => _useCustomMqtt ? _mqtt.activeHost : _httpsRelay.activeHost;
 
   List<GroupMember> get allMembers {
     final list = _members.values.toList();
@@ -136,62 +136,78 @@ class GroupRideProvider with ChangeNotifier {
   }
 
   void _bindMqttStreams() {
-    _memberSub = _mqtt.onMemberUpdated.listen((member) {
-      if (!_isInGroup) return;
-      _members[member.memberId] = member;
-      if (member.isHost) {
-        _hostName = member.displayName;
-      }
+    for (final sub in _transportSubs) {
+      sub.cancel();
+    }
+    _transportSubs.clear();
+
+    _transportSubs.addAll([
+      _mqtt.onMemberUpdated.listen(_onMemberEvent),
+      _httpsRelay.onMemberUpdated.listen(_onMemberEvent),
+      _mqtt.onMemberLeft.listen(_onMemberLeftEvent),
+      _httpsRelay.onMemberLeft.listen(_onMemberLeftEvent),
+      _mqtt.onAlertReceived.listen(_onAlertEvent),
+      _httpsRelay.onAlertReceived.listen(_onAlertEvent),
+      _mqtt.onRoomConfigUpdated.listen(_onConfigEvent),
+      _httpsRelay.onRoomConfigUpdated.listen(_onConfigEvent),
+      _mqtt.onConnectionChanged.listen(_onConnEvent),
+      _httpsRelay.onConnectionChanged.listen(_onConnEvent),
+    ]);
+  }
+
+  void _onMemberEvent(GroupMember member) {
+    if (!_isInGroup) return;
+    _members[member.memberId] = member;
+    if (member.isHost) {
+      _hostName = member.displayName;
+    }
+    _evaluateSeparations(triggerFeedback: false);
+    notifyListeners();
+  }
+
+  void _onMemberLeftEvent(String memberId) {
+    if (_members.remove(memberId) != null) {
       _evaluateSeparations(triggerFeedback: false);
       notifyListeners();
-    });
+    }
+  }
 
-    _memberLeftSub = _mqtt.onMemberLeft.listen((memberId) {
-      if (_members.remove(memberId) != null) {
-        _evaluateSeparations(triggerFeedback: false);
-        notifyListeners();
-      }
-    });
+  void _onAlertEvent(GroupAlert alert) {
+    if (!_isInGroup) return;
+    if (_recentAlerts.any((a) => a.id == alert.id)) return;
+    if (DateTime.now().difference(alert.timestamp).inMinutes > 5) return;
 
-    _alertSub = _mqtt.onAlertReceived.listen((alert) {
-      if (!_isInGroup) return;
-      // Ignore duplicate alerts or stale alerts older than 5 minutes
-      if (_recentAlerts.any((a) => a.id == alert.id)) return;
-      if (DateTime.now().difference(alert.timestamp).inMinutes > 5) return;
+    _recentAlerts.insert(0, alert);
+    if (_recentAlerts.length > 30) {
+      _recentAlerts.removeLast();
+    }
 
-      _recentAlerts.insert(0, alert);
-      if (_recentAlerts.length > 30) {
-        _recentAlerts.removeLast();
-      }
+    if (alert.senderId != _myMemberId) {
+      _activeAlertBanner = alert;
+      _triggerUrgentFeedback(urgent: alert.type.isUrgent);
+    }
+    notifyListeners();
+  }
 
-      if (alert.senderId != _myMemberId) {
-        _activeAlertBanner = alert;
-        _triggerUrgentFeedback(urgent: alert.type.isUrgent);
-      }
-      notifyListeners();
-    });
+  void _onConfigEvent(GroupRoomConfig cfg) {
+    if (!_isInGroup) return;
+    if (cfg.disbanded && !_isHost) {
+      _lastError = 'Trưởng đoàn ${cfg.hostName} đã giải tán đoàn.';
+      leaveOrDisbandGroup(silent: true);
+      return;
+    }
+    _separationAlertMeters = cfg.separationAlertMeters;
+    _hostName = cfg.hostName;
+    _evaluateSeparations(triggerFeedback: false);
+    notifyListeners();
+  }
 
-    _cfgSub = _mqtt.onRoomConfigUpdated.listen((cfg) {
-      if (!_isInGroup) return;
-      if (cfg.disbanded && !_isHost) {
-        _lastError = 'Trưởng đoàn ${cfg.hostName} đã giải tán đoàn.';
-        leaveOrDisbandGroup(silent: true);
-        return;
-      }
-      _separationAlertMeters = cfg.separationAlertMeters;
-      _hostName = cfg.hostName;
-      _evaluateSeparations(triggerFeedback: false);
-      notifyListeners();
-    });
-
-    _connSub = _mqtt.onConnectionChanged.listen((connected) {
-      _isConnected = connected;
-      if (connected && _isInGroup) {
-        // Re-announce our latest position right after reconnect
-        _publishCurrentState(force: true);
-      }
-      notifyListeners();
-    });
+  void _onConnEvent(bool connected) {
+    _isConnected = connected;
+    if (connected && _isInGroup) {
+      _publishCurrentState(force: true);
+    }
+    notifyListeners();
   }
 
   /// Creates a new convoy room as Host.
@@ -270,20 +286,26 @@ class GroupRideProvider with ChangeNotifier {
 
     _isConnecting = true;
     _lastError = null;
+    _useCustomMqtt = brokerConfig.isCustomBroker;
     notifyListeners();
 
-    final ok = await _mqtt.connect(
-      roomCode: roomCode,
-      memberId: _myMemberId,
-      brokerConfig: brokerConfig,
-    );
+    final bool ok;
+    if (_useCustomMqtt) {
+      ok = await _mqtt.connect(
+        roomCode: roomCode,
+        memberId: _myMemberId,
+        brokerConfig: brokerConfig,
+      );
+    } else {
+      ok = await _httpsRelay.connect(roomCode: roomCode);
+    }
 
     if (!ok) {
       _isConnecting = false;
       _isConnected = false;
-      final detail = _mqtt.lastError;
+      final detail = _useCustomMqtt ? _mqtt.lastError : _httpsRelay.lastError;
       _lastError =
-          'Không thể kết nối máy chủ MQTT. Kiểm tra lại kết nối Wi-Fi / 4G hoặc cấu hình Broker trong Cài đặt.'
+          'Không thể kết nối máy chủ Đi Đoàn. Kiểm tra lại kết nối Wi-Fi / 4G hoặc cấu hình Broker trong Cài đặt.'
           '${detail != null && detail.isNotEmpty ? "\n($detail)" : ""}';
       notifyListeners();
       return false;
@@ -307,13 +329,18 @@ class GroupRideProvider with ChangeNotifier {
     }
 
     if (asHost) {
-      _mqtt.publishRoomConfig(GroupRoomConfig(
+      final cfg = GroupRoomConfig(
         roomCode: roomCode,
         hostId: _myMemberId,
         hostName: _myDisplayName,
         separationAlertMeters: separationAlertMeters,
         updatedAt: DateTime.now(),
-      ));
+      );
+      if (_useCustomMqtt) {
+        _mqtt.publishRoomConfig(cfg);
+      } else {
+        _httpsRelay.publishRoomConfig(cfg);
+      }
     }
 
     _publishCurrentState(force: true);
@@ -381,7 +408,11 @@ class GroupRideProvider with ChangeNotifier {
 
     _members[_myMemberId] = me;
     _lastPublishTime = now;
-    _mqtt.publishMember(me);
+    if (_useCustomMqtt) {
+      _mqtt.publishMember(me);
+    } else {
+      _httpsRelay.publishMember(me);
+    }
     _evaluateSeparations(triggerFeedback: false);
     notifyListeners();
   }
@@ -402,7 +433,11 @@ class GroupRideProvider with ChangeNotifier {
     );
     _recentAlerts.insert(0, alert);
     if (_recentAlerts.length > 30) _recentAlerts.removeLast();
-    _mqtt.publishAlert(alert);
+    if (_useCustomMqtt) {
+      _mqtt.publishAlert(alert);
+    } else {
+      _httpsRelay.publishAlert(alert);
+    }
     HapticFeedback.mediumImpact();
     notifyListeners();
   }
@@ -421,13 +456,18 @@ class GroupRideProvider with ChangeNotifier {
     } catch (_) {}
 
     if (_isInGroup && _isHost) {
-      _mqtt.publishRoomConfig(GroupRoomConfig(
+      final cfg = GroupRoomConfig(
         roomCode: _roomCode,
         hostId: _myMemberId,
         hostName: _myDisplayName,
         separationAlertMeters: _separationAlertMeters,
         updatedAt: DateTime.now(),
-      ));
+      );
+      if (_useCustomMqtt) {
+        _mqtt.publishRoomConfig(cfg);
+      } else {
+        _httpsRelay.publishRoomConfig(cfg);
+      }
     }
     _evaluateSeparations(triggerFeedback: false);
     notifyListeners();
@@ -459,19 +499,28 @@ class GroupRideProvider with ChangeNotifier {
   Future<void> leaveOrDisbandGroup({bool silent = false}) async {
     if (_isInGroup) {
       if (_isHost && !silent) {
-        _mqtt.publishRoomConfig(GroupRoomConfig(
+        final cfg = GroupRoomConfig(
           roomCode: _roomCode,
           hostId: _myMemberId,
           hostName: _myDisplayName,
           separationAlertMeters: _separationAlertMeters,
           disbanded: true,
           updatedAt: DateTime.now(),
-        ));
-        // Brief pause so members receive the disband signal before clearing retained cfg
-        await Future.delayed(const Duration(milliseconds: 250));
-        _mqtt.clearRoomConfig();
+        );
+        if (_useCustomMqtt) {
+          _mqtt.publishRoomConfig(cfg);
+          await Future.delayed(const Duration(milliseconds: 250));
+          _mqtt.clearRoomConfig();
+        } else {
+          _httpsRelay.publishRoomConfig(cfg);
+          await Future.delayed(const Duration(milliseconds: 200));
+        }
       }
-      _mqtt.clearMemberPresence(_myMemberId);
+      if (_useCustomMqtt) {
+        _mqtt.clearMemberPresence(_myMemberId);
+      } else {
+        _httpsRelay.clearMemberPresence(_myMemberId);
+      }
       await Future.delayed(const Duration(milliseconds: 120));
     }
 
@@ -480,6 +529,7 @@ class GroupRideProvider with ChangeNotifier {
     _watchdogTimer?.cancel();
     _watchdogTimer = null;
     await _mqtt.disconnect();
+    await _httpsRelay.disconnect();
 
     _isInGroup = false;
     _isHost = false;
@@ -607,12 +657,12 @@ class GroupRideProvider with ChangeNotifier {
   void dispose() {
     _standaloneGpsSub?.cancel();
     _watchdogTimer?.cancel();
-    _memberSub?.cancel();
-    _memberLeftSub?.cancel();
-    _alertSub?.cancel();
-    _cfgSub?.cancel();
-    _connSub?.cancel();
+    for (final sub in _transportSubs) {
+      sub.cancel();
+    }
+    _transportSubs.clear();
     _mqtt.dispose();
+    _httpsRelay.dispose();
     super.dispose();
   }
 }

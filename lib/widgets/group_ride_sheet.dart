@@ -205,7 +205,9 @@ class _GroupRideSheetState extends State<GroupRideSheet> {
                                     ? (group.isConnected
                                         ? 'Mã hóa AES-256 • ${group.activeBrokerHost}'
                                         : 'Đang kết nối lại 4G...')
-                                    : 'Mã hóa đầu-cuối AES-256 • ${settings.mqttBrokerConfig.effectiveHost}',
+                                    : (settings.mqttBrokerConfig.isCustomBroker
+                                        ? 'Mã hóa AES-256 • ${settings.mqttBrokerConfig.effectiveHost}'
+                                        : 'Mã hóa AES-256 • Kênh HTTPS 443 (Wi-Fi / 4G)'),
                                 style: const TextStyle(fontSize: 11, color: Colors.grey),
                                 overflow: TextOverflow.ellipsis,
                               ),

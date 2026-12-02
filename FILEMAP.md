@@ -67,9 +67,10 @@
 - `lib/screens/trip_detail_screen.dart` — Xem chi tiết 1 chuyến đi: bản đồ phân màu đoạn **Mới** vs **Đã đi**, hiển thị chuỗi phương tiện của chuyến và tự đổi icon phương tiện theo đúng thời điểm khi kéo thanh tua lại.
 - `lib/screens/settings_screen.dart` — Cài đặt đầy đủ: nguồn bản đồ, API key Google / OpenMap-NDAMaps, biểu tượng xe & la bàn, vị trí Nhà, danh sách địa điểm ghim khác, tải bản đồ offline, chạy ngầm tự động ghi, tự ngắt khi dừng, sao lưu/khôi phục Google Drive.
 
-### 2.5. Dịch vụ nền & Thuật toán (`lib/services/` — 18 files)
+### 2.5. Dịch vụ nền & Thuật toán (`lib/services/` — 19 files)
 - `lib/services/group_crypto_service.dart` — Mã hóa đầu-cuối (E2EE) cho Đi Theo Đoàn: sinh mã phòng 6 ký tự, băm SHA-256 ẩn danh tên topic, mã hóa AES-256-CBC + xác thực toàn vẹn HMAC-SHA256.
-- `lib/services/group_mqtt_service.dart` — Kênh truyền thời gian thực MQTT qua TLS 8883 (`broker.emqx.io` / dự phòng `broker.hivemq.com` / hỗ trợ HiveMQ Cloud riêng), tự xóa trạng thái trên RAM Broker khi rời hoặc giải tán đoàn.
+- `lib/services/group_https_relay_service.dart` — Kênh truyền thời gian thực mặc định qua cổng HTTPS/WSS 443 (`ntfy.sh`), vượt mọi tường lửa Wi-Fi/Hotspot/4G khi các cổng MQTT bị chặn; toàn bộ dữ liệu mã hóa AES-256 E2EE.
+- `lib/services/group_mqtt_service.dart` — Kênh truyền MQTT qua TLS 8883 / WSS 8084 / TCP 1883 dành cho người dùng cấu hình cụm HiveMQ Cloud riêng trong Cài đặt.
 - `lib/services/recap_card_service.dart` — `RecapCardService`: sinh ảnh chốt sổ hành trình dọc 9:16 (`1080x1920 PNG`) phong cách Dark Luxury với viền gradient, mini map lộ trình neon phát sáng, 4 ô chỉ số glassmorphism (km mới, tổng km, thời gian, tốc độ) và dải ribbon 3-4 ảnh check-in nổi bật.
 - `lib/services/story_video_service.dart` — `StoryVideoService`: dựng video story dọc 9:16 (`720x1280 MP4, 20fps`): vẽ vệt sáng xe chạy theo thời gian thực, tạm dừng ~1.5s popup thẻ ảnh check-in kèm địa danh/giờ, chuyển cảnh mượt sang ảnh chốt sổ và phối hợp native MediaCodec xuất video hoàn chỉnh.
 - `lib/services/app_update_service.dart` — `AppUpdateService`: gọi GitHub API `releases/latest` (kèm token nếu repo private), so sánh `AppVersionInfo`, tải APK có tiến trình/huỷ (xử lý redirect S3 không gửi lại token) và gọi MethodChannel `trluc.top/app_updater` để mở trình cài đặt.
