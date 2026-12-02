@@ -60,22 +60,24 @@ class _OfflineMapPreloadDialogState extends State<OfflineMapPreloadDialog> {
   OfflineDownloadProgress? _currentProgress;
   StreamSubscription<OfflineDownloadProgress>? _sub;
 
-  // Key Vietnam provincial coordinates
+  // Key Vietnam provincial/regional coordinates (34 provinces/cities standard)
   final Map<String, LatLng> _provinceCoords = {
     'Hà Nội': const LatLng(21.028511, 105.854444),
     'TP. Hồ Chí Minh': const LatLng(10.823099, 106.629664),
+    'Vũng Tàu (TP. Hồ Chí Minh)': const LatLng(10.3460, 107.0843),
     'Đà Nẵng': const LatLng(16.054407, 108.202167),
     'Hải Phòng': const LatLng(20.844912, 106.688084),
     'Cần Thơ': const LatLng(10.045162, 105.746857),
+    'TP. Huế': const LatLng(16.4637, 107.5909),
     'Quảng Ninh': const LatLng(20.9505, 107.0734),
-    'Lâm Đồng': const LatLng(11.9404, 108.4583),
-    'Khánh Hoà': const LatLng(12.2388, 109.1967),
+    'Lâm Đồng (Đà Lạt)': const LatLng(11.9404, 108.4583),
+    'Khánh Hoà (Nha Trang)': const LatLng(12.2388, 109.1967),
     'Ninh Bình': const LatLng(20.2506, 105.9745),
-    'Thừa Thiên Huế': const LatLng(16.4637, 107.5909),
-    'Bà Rịa - Vũng Tàu': const LatLng(10.3460, 107.0843),
     'Lào Cai': const LatLng(22.4856, 103.9707),
-    'Hà Giang': const LatLng(22.8233, 104.9836),
-    'Kiên Giang': const LatLng(10.0125, 105.0809),
+    'Tuyên Quang (Hà Giang)': const LatLng(22.8233, 104.9836),
+    'An Giang (Phú Quốc / Rạch Giá)': const LatLng(10.0125, 105.0809),
+    'Tây Ninh': const LatLng(11.3100, 106.0983),
+    'Đồng Nai': const LatLng(10.9574, 106.8427),
   };
 
   @override

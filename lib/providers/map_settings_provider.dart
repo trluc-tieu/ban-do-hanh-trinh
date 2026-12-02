@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../models/group_ride.dart';
 import '../models/vehicle_type.dart';
 import '../services/goong_service.dart';
 import '../services/openmap_service.dart';
@@ -36,7 +37,27 @@ class MapSettingsProvider with ChangeNotifier {
   // Optional GitHub token for checking/downloading updates from a private repository
   String _githubUpdateToken = '';
 
+  // Optional custom MQTT Broker (e.g. private HiveMQ Cloud Free cluster) for Group Ride
+  String _mqttHost = '';
+  int _mqttPort = MqttBrokerConfig.defaultTlsPort;
+  bool _mqttUseTls = true;
+  String _mqttUsername = '';
+  String _mqttPassword = '';
+
   String get githubUpdateToken => _githubUpdateToken;
+  String get mqttHost => _mqttHost;
+  int get mqttPort => _mqttPort;
+  bool get mqttUseTls => _mqttUseTls;
+  String get mqttUsername => _mqttUsername;
+  String get mqttPassword => _mqttPassword;
+
+  MqttBrokerConfig get mqttBrokerConfig => MqttBrokerConfig(
+        host: _mqttHost.isEmpty ? MqttBrokerConfig.defaultPublicHost : _mqttHost,
+        port: _mqttPort,
+        useTls: _mqttUseTls,
+        username: _mqttUsername,
+        password: _mqttPassword,
+      );
 
   bool get backgroundAutoTrack => _backgroundAutoTrack;
   double get autoTrackMinSpeedKmh => _autoTrackMinSpeedKmh;
@@ -87,6 +108,11 @@ class MapSettingsProvider with ChangeNotifier {
       _openmapDomain = prefs.getString('openmap_domain') ?? _openmapDomain;
       _openmapCustomTileUrl = prefs.getString('openmap_custom_tile_url') ?? _openmapCustomTileUrl;
       _githubUpdateToken = prefs.getString('github_update_token') ?? _githubUpdateToken;
+      _mqttHost = prefs.getString('mqtt_broker_host') ?? '';
+      _mqttPort = prefs.getInt('mqtt_broker_port') ?? MqttBrokerConfig.defaultTlsPort;
+      _mqttUseTls = prefs.getBool('mqtt_broker_tls') ?? true;
+      _mqttUsername = prefs.getString('mqtt_broker_user') ?? '';
+      _mqttPassword = prefs.getString('mqtt_broker_pass') ?? '';
       _distanceFilter = prefs.getInt('distance_filter') ?? 5;
       _showFogOfWar = prefs.getBool('show_fog_of_war') ?? true;
       _autoCenter = prefs.getBool('auto_center') ?? true;
@@ -277,5 +303,36 @@ class MapSettingsProvider with ChangeNotifier {
     } else {
       await prefs.setString('github_update_token', _githubUpdateToken);
     }
+  }
+
+  Future<void> updateMqttBrokerConfig({
+    required String host,
+    required int port,
+    required bool useTls,
+    required String username,
+    required String password,
+  }) async {
+    _mqttHost = host.trim();
+    _mqttPort = port > 0 ? port : (useTls ? 8883 : 1883);
+    _mqttUseTls = useTls;
+    _mqttUsername = username.trim();
+    _mqttPassword = password;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('mqtt_broker_host', _mqttHost);
+    await prefs.setInt('mqtt_broker_port', _mqttPort);
+    await prefs.setBool('mqtt_broker_tls', _mqttUseTls);
+    await prefs.setString('mqtt_broker_user', _mqttUsername);
+    await prefs.setString('mqtt_broker_pass', _mqttPassword);
+  }
+
+  Future<void> resetMqttBrokerToDefault() async {
+    await updateMqttBrokerConfig(
+      host: '',
+      port: MqttBrokerConfig.defaultTlsPort,
+      useTls: true,
+      username: '',
+      password: '',
+    );
   }
 }

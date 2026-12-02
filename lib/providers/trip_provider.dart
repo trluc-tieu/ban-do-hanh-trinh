@@ -77,7 +77,8 @@ class TripProvider with ChangeNotifier {
       final fresh = summary.newMetersByTripProvince[trip.id] ?? const {};
       final totalTraveled = traveled.values.fold(0.0, (a, b) => a + b);
 
-      traveled.forEach((province, meters) {
+      traveled.forEach((rawProvince, meters) {
+        final province = VietnamProvinces.normalizeProvinceName(rawProvince);
         traveledKm[province] = (traveledKm[province] ?? 0.0) + meters / 1000.0;
         // Count the province if the trip really drove through it, or when the
         // whole trip is tiny (short trips still mark their start/end province).
@@ -85,7 +86,8 @@ class TripProvider with ChangeNotifier {
           tripCount[province] = (tripCount[province] ?? 0) + 1;
         }
       });
-      fresh.forEach((province, meters) {
+      fresh.forEach((rawProvince, meters) {
+        final province = VietnamProvinces.normalizeProvinceName(rawProvince);
         newKm[province] = (newKm[province] ?? 0.0) + meters / 1000.0;
       });
     }

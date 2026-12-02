@@ -70,9 +70,10 @@ class CompanionQuotes {
       );
     }
 
-    if (exploredCount >= 10) {
+    const total = VietnamProvinces.totalProvinces;
+    if (exploredCount >= 8) {
       candidates.add(
-        'Tụi mình đã đặt chân tới $exploredCount/63 tỉnh thành rồi đó! Còn ${63 - exploredCount} vùng đất nữa đang đợi phía trước.',
+        'Tụi mình đã đặt chân tới $exploredCount/$total tỉnh thành rồi đó! Còn ${total - exploredCount} vùng đất nữa đang đợi phía trước.',
       );
     } else if (exploredCount >= 2) {
       candidates.add(

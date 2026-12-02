@@ -25,76 +25,151 @@ class ProvinceStats {
 }
 
 class VietnamProvinces {
+  /// Tổng số đơn vị hành chính cấp tỉnh Việt Nam theo Nghị quyết 202/2025/QH15
+  /// (6 thành phố trực thuộc Trung ương + 28 tỉnh = 34 tỉnh/thành phố, áp dụng từ 01/07/2025).
+  static const int totalProvinces = 34;
+
   static const List<String> allProvinces = [
+    // 6 Thành phố trực thuộc Trung ương
     'Hà Nội',
     'TP. Hồ Chí Minh',
-    'Đà Nẵng',
     'Hải Phòng',
+    'Đà Nẵng',
     'Cần Thơ',
+    'TP. Huế',
+    // 28 Tỉnh
     'An Giang',
-    'Bà Rịa - Vũng Tàu',
-    'Bắc Giang',
-    'Bắc Kạn',
-    'Bạc Liêu',
     'Bắc Ninh',
-    'Bến Tre',
-    'Bình Định',
-    'Bình Dương',
-    'Bình Phước',
-    'Bình Thuận',
     'Cà Mau',
     'Cao Bằng',
     'Đắk Lắk',
-    'Đắk Nông',
     'Điện Biên',
     'Đồng Nai',
     'Đồng Tháp',
     'Gia Lai',
-    'Hà Giang',
-    'Hà Nam',
     'Hà Tĩnh',
-    'Hải Dương',
-    'Hậu Giang',
-    'Hoà Bình',
     'Hưng Yên',
     'Khánh Hoà',
-    'Kiên Giang',
-    'Kon Tum',
     'Lai Châu',
     'Lâm Đồng',
     'Lạng Sơn',
     'Lào Cai',
-    'Long An',
-    'Nam Định',
     'Nghệ An',
     'Ninh Bình',
-    'Ninh Thuận',
     'Phú Thọ',
-    'Phú Yên',
-    'Quảng Bình',
-    'Quảng Nam',
     'Quảng Ngãi',
     'Quảng Ninh',
     'Quảng Trị',
-    'Sóc Trăng',
     'Sơn La',
     'Tây Ninh',
-    'Thái Bình',
     'Thái Nguyên',
     'Thanh Hoá',
-    'Thừa Thiên Huế',
-    'Tiền Giang',
-    'Trà Vinh',
     'Tuyên Quang',
     'Vĩnh Long',
-    'Vĩnh Phúc',
-    'Yên Bái',
   ];
 
-  /// Offline reference points (thành phố, thị xã, huyện lỵ) for the 63 former
-  /// provinces. A coordinate is resolved to the province owning the nearest
-  /// reference point, giving accurate results along highways crossing many
-  /// provinces (e.g. TP.HCM -> Bình Dương/Đồng Nai -> Lâm Đồng) fully offline.
+  /// Ánh xạ tên tỉnh cũ (trước 01/07/2025) hoặc biến thể chính tả về đúng 1 trong 34 tỉnh/thành mới.
+  static const Map<String, String> formerToMergedProvince = {
+    'Hà Giang': 'Tuyên Quang',
+    'Yên Bái': 'Lào Cai',
+    'Bắc Kạn': 'Thái Nguyên',
+    'Bắc Cạn': 'Thái Nguyên',
+    'Vĩnh Phúc': 'Phú Thọ',
+    'Hoà Bình': 'Phú Thọ',
+    'Hòa Bình': 'Phú Thọ',
+    'Bắc Giang': 'Bắc Ninh',
+    'Thái Bình': 'Hưng Yên',
+    'Hải Dương': 'Hải Phòng',
+    'Hà Nam': 'Ninh Bình',
+    'Nam Định': 'Ninh Bình',
+    'Quảng Bình': 'Quảng Trị',
+    'Quảng Nam': 'Đà Nẵng',
+    'Kon Tum': 'Quảng Ngãi',
+    'Bình Định': 'Gia Lai',
+    'Phú Yên': 'Đắk Lắk',
+    'Ninh Thuận': 'Khánh Hoà',
+    'Khánh Hòa': 'Khánh Hoà',
+    'Đắk Nông': 'Lâm Đồng',
+    'Đăk Nông': 'Lâm Đồng',
+    'Bình Thuận': 'Lâm Đồng',
+    'Bình Dương': 'TP. Hồ Chí Minh',
+    'Bà Rịa - Vũng Tàu': 'TP. Hồ Chí Minh',
+    'Bà Rịa – Vũng Tàu': 'TP. Hồ Chí Minh',
+    'Bình Phước': 'Đồng Nai',
+    'Long An': 'Tây Ninh',
+    'Tiền Giang': 'Đồng Tháp',
+    'Bến Tre': 'Vĩnh Long',
+    'Trà Vinh': 'Vĩnh Long',
+    'Hậu Giang': 'Cần Thơ',
+    'Sóc Trăng': 'Cần Thơ',
+    'Kiên Giang': 'An Giang',
+    'Bạc Liêu': 'Cà Mau',
+    'Thừa Thiên Huế': 'TP. Huế',
+    'Thừa Thiên - Huế': 'TP. Huế',
+    'Thanh Hóa': 'Thanh Hoá',
+  };
+
+  /// Danh sách các địa phương hợp nhất của 23 tỉnh/thành sáp nhập (phục vụ hiển thị & tìm kiếm tên cũ).
+  static const Map<String, List<String>> mergedComponents = {
+    'Tuyên Quang': ['Tuyên Quang', 'Hà Giang'],
+    'Lào Cai': ['Lào Cai', 'Yên Bái'],
+    'Thái Nguyên': ['Thái Nguyên', 'Bắc Kạn'],
+    'Phú Thọ': ['Phú Thọ', 'Vĩnh Phúc', 'Hoà Bình'],
+    'Bắc Ninh': ['Bắc Ninh', 'Bắc Giang'],
+    'Hưng Yên': ['Hưng Yên', 'Thái Bình'],
+    'Hải Phòng': ['Hải Phòng', 'Hải Dương'],
+    'Ninh Bình': ['Ninh Bình', 'Hà Nam', 'Nam Định'],
+    'Quảng Trị': ['Quảng Trị', 'Quảng Bình'],
+    'Đà Nẵng': ['Đà Nẵng', 'Quảng Nam'],
+    'Quảng Ngãi': ['Quảng Ngãi', 'Kon Tum'],
+    'Gia Lai': ['Gia Lai', 'Bình Định'],
+    'Đắk Lắk': ['Đắk Lắk', 'Phú Yên'],
+    'Khánh Hoà': ['Khánh Hoà', 'Ninh Thuận'],
+    'Lâm Đồng': ['Lâm Đồng', 'Đắk Nông', 'Bình Thuận'],
+    'TP. Hồ Chí Minh': ['TP.HCM', 'Bình Dương', 'Bà Rịa - Vũng Tàu'],
+    'Đồng Nai': ['Đồng Nai', 'Bình Phước'],
+    'Tây Ninh': ['Tây Ninh', 'Long An'],
+    'Đồng Tháp': ['Đồng Tháp', 'Tiền Giang'],
+    'Vĩnh Long': ['Vĩnh Long', 'Bến Tre', 'Trà Vinh'],
+    'Cần Thơ': ['Cần Thơ', 'Hậu Giang', 'Sóc Trăng'],
+    'An Giang': ['An Giang', 'Kiên Giang'],
+    'Cà Mau': ['Cà Mau', 'Bạc Liêu'],
+  };
+
+  /// Ghi chú ngắn gọn các tỉnh hợp nhất để người dùng dễ nhận biết.
+  static String? mergedSubtitle(String province) {
+    final parts = mergedComponents[province];
+    if (parts == null || parts.length < 2) return null;
+    return 'Hợp nhất: ${parts.join(', ')}';
+  }
+
+  /// Kiểm tra tỉnh có khớp từ khoá tìm kiếm (hỗ trợ cả tên mới, không dấu và tên tỉnh cũ trước sáp nhập).
+  static bool matchesSearch(String province, String rawQuery) {
+    final q = _stripAccents(rawQuery.trim().toLowerCase());
+    if (q.isEmpty) return true;
+    if (_stripAccents(province.toLowerCase()).contains(q)) return true;
+
+    final parts = mergedComponents[province];
+    if (parts != null) {
+      for (final part in parts) {
+        if (_stripAccents(part.toLowerCase()).contains(q)) return true;
+      }
+    }
+    if (province == 'TP. Huế' && 'thua thien hue'.contains(q)) return true;
+    if (province == 'TP. Hồ Chí Minh' && ('sai gon'.contains(q) || 'vung tau'.contains(q))) {
+      return true;
+    }
+    return false;
+  }
+
+  /// Chuẩn hoá tên tỉnh bất kỳ (kể cả tên cũ trước 07/2025) về đúng tên chuẩn trong 34 tỉnh/thành.
+  static String normalizeProvinceName(String name) {
+    final trimmed = name.trim();
+    return formerToMergedProvince[trimmed] ?? trimmed;
+  }
+
+  /// Offline reference points (thành phố, thị xã, huyện lỵ) phủ kín toàn bộ 63 vùng địa lý,
+  /// tự động ánh xạ về 34 tỉnh/thành phố mới thông qua [formerToMergedProvince].
   /// Flat list format: [lat1, lng1, lat2, lng2, ...].
   static const Map<String, List<double>> _seeds = {
     'TP. Hồ Chí Minh': [
@@ -248,7 +323,7 @@ class VietnamProvinces {
       16.060, 108.220, 16.070, 108.150, 16.100, 108.250, 16.000, 108.100,
       16.000, 108.260, 15.990, 107.990, 16.120, 108.130,
     ],
-    'Thừa Thiên Huế': [
+    'TP. Huế': [
       16.460, 107.590, 16.280, 107.870, 16.240, 108.060, 16.270, 107.230,
       16.400, 107.680, 16.570, 107.360, 16.480, 107.710, 16.160, 107.700,
       16.580, 107.500,
@@ -414,8 +489,9 @@ class VietnamProvinces {
     if (cached != null) return cached;
     final list = <_ProvinceSeed>[];
     _seeds.forEach((name, flat) {
+      final canonical = normalizeProvinceName(name);
       for (int i = 0; i + 1 < flat.length; i += 2) {
-        list.add(_ProvinceSeed(name, flat[i], flat[i + 1]));
+        list.add(_ProvinceSeed(canonical, flat[i], flat[i + 1]));
       }
     });
     _seedCache = list;
@@ -428,8 +504,8 @@ class VietnamProvinces {
     return lat >= 8.0 && lat <= 23.6 && lng >= 102.0 && lng <= 110.0;
   }
 
-  /// Resolves a coordinate to one of the 63 provinces fully offline using the
-  /// nearest administrative reference point. Results are cached per ~1km cell.
+  /// Resolves a coordinate to one of the 34 provinces/cities fully offline using
+  /// the nearest administrative reference point. Results are cached per ~1km cell.
   static String provinceForCoordinate(double lat, double lng) {
     final cellLat = (lat * 100).floor();
     final cellLng = (lng * 100).floor();
@@ -460,14 +536,13 @@ class VietnamProvinces {
   }
 
   static double _cosDeg(double deg) {
-    // Small Taylor-free helper avoiding dart:math import in the model layer.
     final rad = deg * 3.141592653589793 / 180.0;
     final x2 = rad * rad;
     return 1 - x2 / 2 + x2 * x2 / 24 - x2 * x2 * x2 / 720;
   }
 
   /// Text-based fallback: returns the province mentioned LAST in the address
-  /// (Vietnamese addresses end with the province), accent-insensitive.
+  /// (supporting both the 34 current names and all former province/city aliases).
   static String? matchProvinceFromText(String? address) {
     if (address == null || address.trim().isEmpty) return null;
     final text = _stripAccents(address.toLowerCase());
@@ -489,22 +564,31 @@ class VietnamProvinces {
     for (final p in allProvinces) {
       consider(_stripAccents(p.toLowerCase()), p);
     }
+    formerToMergedProvince.forEach((former, merged) {
+      consider(_stripAccents(former.toLowerCase()), merged);
+    });
     consider('ho chi minh', 'TP. Hồ Chí Minh');
     consider('sai gon', 'TP. Hồ Chí Minh');
     consider('tphcm', 'TP. Hồ Chí Minh');
+    consider('vung tau', 'TP. Hồ Chí Minh');
+    consider('thu dau mot', 'TP. Hồ Chí Minh');
     consider('ha noi', 'Hà Nội');
     consider('da nang', 'Đà Nẵng');
-    consider('vung tau', 'Bà Rịa - Vũng Tàu');
+    consider('hoi an', 'Đà Nẵng');
+    consider('thua thien hue', 'TP. Huế');
+    consider('hue', 'TP. Huế');
     consider('da lat', 'Lâm Đồng');
+    consider('phan thiet', 'Lâm Đồng');
     consider('nha trang', 'Khánh Hoà');
+    consider('quy nhon', 'Gia Lai');
+    consider('phu quoc', 'An Giang');
+    consider('sa pa', 'Lào Cai');
+    consider('sapa', 'Lào Cai');
+    consider('ha long', 'Quảng Ninh');
     return best;
   }
 
-  /// Matches a location to one of the 63 provinces.
-  ///
-  /// Coordinates are always preferred (accurate per-point offline lookup).
-  /// The address text is only used when coordinates are missing/invalid,
-  /// because reverse-geocoders now return post-2025 merged province names.
+  /// Matches a location to one of Vietnam's 34 provinces/cities.
   static String matchProvince(double lat, double lng, String? address) {
     if (isInsideVietnam(lat, lng)) {
       return provinceForCoordinate(lat, lng);

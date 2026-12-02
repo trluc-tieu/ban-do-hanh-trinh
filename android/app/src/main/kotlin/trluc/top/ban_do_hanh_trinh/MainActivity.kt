@@ -30,6 +30,62 @@ class MainActivity : FlutterActivity() {
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, "trluc.top/compass")
             .setStreamHandler(handler)
 
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "trluc.top/story_creator")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "encodeStoryVideo" -> {
+                        val frameDirPath = call.argument<String>("frameDir")
+                        val frameCount = call.argument<Int>("frameCount") ?: 0
+                        val width = call.argument<Int>("width") ?: 720
+                        val height = call.argument<Int>("height") ?: 1280
+                        val fps = call.argument<Int>("fps") ?: 24
+                        val outputPath = call.argument<String>("outputPath")
+                        val audioTheme = call.argument<String>("audioTheme")
+
+                        if (frameDirPath == null || outputPath == null) {
+                            result.error("INVALID_ARGS", "Missing frame directory or output path", null)
+                            return@setMethodCallHandler
+                        }
+
+                        Thread {
+                            val frameDir = File(frameDirPath)
+                            val outputFile = File(outputPath)
+                            val success = StoryVideoEncoder.encodeFramesToMp4(
+                                frameDir, frameCount, width, height, fps, outputFile, audioTheme
+                            )
+                            runOnUiThread {
+                                if (success && outputFile.exists()) {
+                                    result.success(outputFile.absolutePath)
+                                } else {
+                                    result.error("ENCODE_FAILED", "Failed to encode story video", null)
+                                }
+                            }
+                        }.start()
+                    }
+
+                    "saveMediaToGallery" -> {
+                        val filePath = call.argument<String>("filePath")
+                        val isVideo = call.argument<Boolean>("isVideo") ?: false
+                        val title = call.argument<String>("title") ?: "BanDoHanhTrinh"
+
+                        if (filePath == null) {
+                            result.error("INVALID_PATH", "Empty file path", null)
+                            return@setMethodCallHandler
+                        }
+
+                        Thread {
+                            val file = File(filePath)
+                            val uri = StoryVideoEncoder.saveMediaToGallery(applicationContext, file, isVideo, title)
+                            runOnUiThread {
+                                result.success(uri)
+                            }
+                        }.start()
+                    }
+
+                    else -> result.notImplemented()
+                }
+            }
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "trluc.top/app_updater")
             .setMethodCallHandler { call, result ->
                 when (call.method) {

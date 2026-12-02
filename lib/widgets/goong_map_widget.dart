@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
+import '../models/group_ride.dart';
 import '../models/pinned_place.dart';
 import '../models/track_point.dart';
 import '../models/vehicle_type.dart';
@@ -40,6 +41,8 @@ class GoongMapWidget extends StatefulWidget {
   final LatLng? endPoint;
   final LatLng? highlightedPoint; // point selected during inspection replay
   final VehicleType? highlightedVehicleType; // vehicle active at highlighted replay point
+  final List<GroupMember>? groupMembers; // live convoy teammates
+  final void Function(GroupMember)? onGroupMemberTap;
   final bool showControls;
   final double controlsBottomOffset;
   final Function(MapController)? onMapReady;
@@ -64,6 +67,8 @@ class GoongMapWidget extends StatefulWidget {
     this.endPoint,
     this.highlightedPoint,
     this.highlightedVehicleType,
+    this.groupMembers,
+    this.onGroupMemberTap,
     this.showControls = true,
     this.controlsBottomOffset = 20.0,
     this.onMapReady,
@@ -830,6 +835,68 @@ class _GoongMapWidgetState extends State<GoongMapWidget>
           ),
         ),
       );
+    }
+
+    // Live Group Ride teammates markers
+    if (widget.groupMembers != null && widget.groupMembers!.isNotEmpty) {
+      for (final member in widget.groupMembers!) {
+        if (!member.hasValidLocation) continue;
+        final isFresh = member.isSignalFresh();
+        final borderColor = !isFresh
+            ? Colors.redAccent
+            : (member.isHost ? Colors.amber : Colors.white);
+
+        markers.add(
+          Marker(
+            point: LatLng(member.latitude, member.longitude),
+            width: 110,
+            height: 62,
+            rotate: true,
+            child: GestureDetector(
+              onTap: () => widget.onGroupMemberTap?.call(member),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: isFresh ? member.color : Colors.grey.shade600,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: borderColor, width: 2.5),
+                      boxShadow: const [
+                        BoxShadow(color: Colors.black38, blurRadius: 5, offset: Offset(0, 2)),
+                      ],
+                    ),
+                    child: Icon(member.vehicleType.icon, color: Colors.white, size: 18),
+                  ),
+                  const SizedBox(height: 2),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0F172A).withValues(alpha: 0.88),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: borderColor.withValues(alpha: 0.7), width: 0.8),
+                    ),
+                    child: Text(
+                      isFresh
+                          ? '${member.displayName} • ${member.speedKmh.toStringAsFixed(0)}km/h'
+                          : '${member.displayName} (Mất sóng)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: isFresh ? Colors.white : Colors.redAccent,
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
     }
 
     // Home ("Nhà") + Custom Pinned Places (work, school, cafe, scenic...)

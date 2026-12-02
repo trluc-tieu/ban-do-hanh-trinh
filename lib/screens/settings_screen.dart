@@ -43,6 +43,123 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (mounted) setState(() => _currentVersionLabel = v.displayVersion);
   }
 
+  Future<void> _editMqttBrokerConfig() async {
+    final settings = Provider.of<MapSettingsProvider>(context, listen: false);
+    final hostCtrl = TextEditingController(text: settings.mqttHost);
+    final portCtrl = TextEditingController(text: '${settings.mqttPort}');
+    final userCtrl = TextEditingController(text: settings.mqttUsername);
+    final passCtrl = TextEditingController(text: settings.mqttPassword);
+    bool useTls = settings.mqttUseTls;
+
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Cấu hình MQTT / HiveMQ Cloud'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Để trống Host nếu muốn dùng máy chủ miễn phí tích hợp sẵn (vẫn mã hóa đầu-cuối AES-256). Nhập thông tin HiveMQ Cloud nếu muốn dùng cụm máy chủ riêng.',
+                  style: TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: hostCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Broker Host (VD: xxx.s1.eu.hivemq.cloud)',
+                    isDense: true,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.all(Radius.circular(10))),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: portCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Cổng Port (Mặc định TLS: 8883)',
+                    isDense: true,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.all(Radius.circular(10))),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: userCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Username (tuỳ chọn)',
+                    isDense: true,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.all(Radius.circular(10))),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: passCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Password (tuỳ chọn)',
+                    isDense: true,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.all(Radius.circular(10))),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: const Text('Bật mã hóa đường truyền TLS/SSL', style: TextStyle(fontSize: 13)),
+                  value: useTls,
+                  onChanged: (v) => setDialogState(() => useTls = v),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'reset'),
+              child: const Text('Về mặc định'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'cancel'),
+              child: const Text('Huỷ'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, 'save'),
+              child: const Text('Lưu'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (action == 'save') {
+      await settings.updateMqttBrokerConfig(
+        host: hostCtrl.text,
+        port: int.tryParse(portCtrl.text.trim()) ?? (useTls ? 8883 : 1883),
+        useTls: useTls,
+        username: userCtrl.text,
+        password: passCtrl.text,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Đã lưu cấu hình máy chủ Đi Đoàn (MQTT).')),
+        );
+      }
+    } else if (action == 'reset') {
+      await settings.resetMqttBrokerToDefault();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Đã khôi phục máy chủ MQTT mặc định miễn phí.')),
+        );
+      }
+    }
+
+    hostCtrl.dispose();
+    portCtrl.dispose();
+    userCtrl.dispose();
+    passCtrl.dispose();
+  }
+
   Future<void> _editGithubToken() async {
     final settings = Provider.of<MapSettingsProvider>(context, listen: false);
     final controller = TextEditingController(text: settings.githubUpdateToken);
@@ -268,7 +385,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ? 'Đang ưu tiên Google Maps (với dự phòng Nominatim & Ngoại tuyến).'
                         : settings.activeEngine == MapEngineProvider.openmap
                             ? 'Đang sử dụng OpenMap.vn / NDAMaps (${settings.openmapDomain}) để dịch ngược địa chỉ hành chính Việt Nam mới.'
-                            : 'Chế độ Ngoại Tuyến 100%: Không gửi bất kỳ yêu cầu mạng nào, tự động nhận diện 63 Tỉnh/Thành cục bộ.',
+                            : 'Chế độ Ngoại Tuyến 100%: Không gửi bất kỳ yêu cầu mạng nào, tự động nhận diện 34 Tỉnh/Thành cục bộ.',
                     style: TextStyle(
                       fontSize: 12,
                       color: settings.activeEngine == MapEngineProvider.google
@@ -1057,6 +1174,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 20),
 
           // Section: App Update (GitHub Releases)
+          _sectionHeader('ĐI THEO ĐOÀN — MÁY CHỦ MQTT (4G • E2EE)', Icons.groups_rounded),
+          Card(
+            child: ListTile(
+              leading: Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: Colors.indigo.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(Icons.hub_rounded, color: Colors.indigo),
+              ),
+              title: const Text('Máy chủ MQTT / HiveMQ Cloud', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+              subtitle: Text(
+                settings.mqttBrokerConfig.isCustomBroker
+                    ? 'Đang dùng máy chủ riêng: ${settings.mqttBrokerConfig.effectiveHost}:${settings.mqttBrokerConfig.effectivePort} (AES-256 E2EE)'
+                    : 'Mặc định miễn phí (${settings.mqttBrokerConfig.effectiveHost}:8883) • Mã hóa đầu-cuối AES-256. Chạm để cấu hình HiveMQ Cloud riêng.',
+                style: const TextStyle(fontSize: 12),
+              ),
+              trailing: const Icon(Icons.edit_outlined, size: 18),
+              onTap: _editMqttBrokerConfig,
+            ),
+          ),
+
+          const SizedBox(height: 20),
+
           _sectionHeader('CẬP NHẬT ỨNG DỤNG', Icons.system_update_rounded),
           Card(
             child: Column(

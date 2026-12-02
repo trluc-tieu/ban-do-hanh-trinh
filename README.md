@@ -1,6 +1,6 @@
 # 🗺️ Bản Đồ Hành Trình (Journey Discovery & Fog of War)
 
-Ứng dụng di động Flutter (Android) giúp ghi lại lịch sử di chuyển, khám phá bản đồ thực tế theo cơ chế mở sương mù (**Fog of War**), tính toán chính xác số kilomet đường mới không trùng lặp, mở khóa 63 tỉnh/thành Việt Nam, gom bộ sưu tập ảnh theo địa điểm, tự động nhận diện chuyến đi chạy ngầm và hỗ trợ cập nhật ứng dụng tự động qua GitHub Releases.
+Ứng dụng di động Flutter (Android) giúp ghi lại lịch sử di chuyển, khám phá bản đồ thực tế theo cơ chế mở sương mù (**Fog of War**), tính toán chính xác số kilomet đường mới không trùng lặp, mở khóa 34 tỉnh/thành Việt Nam (theo Nghị quyết 202/2025/QH15), gom bộ sưu tập ảnh theo địa điểm, xuất Video Story 9:16 & Ảnh Chốt Sổ, tự động nhận diện chuyến đi chạy ngầm và hỗ trợ cập nhật ứng dụng tự động qua GitHub Releases.
 
 > [!NOTE]
 > Ứng dụng hoạt động với kiến trúc đa nguồn bản đồ trực tiếp (**Google Maps**, **OpenMap.vn / NDAMaps Vector**, **OpenStreetMap**, **ESRI**, **Offline Maps**)
@@ -35,11 +35,11 @@
 ### 5. Ghim Địa Điểm Thông Minh & Tìm Kiếm Từ Xa
 - **Ghim vị trí "Nhà"**: Bán kính nhận diện 50m, tự động nhận diện xuất phát hoặc kết thúc tại Nhà.
 - **Ghim đa danh mục**: Công ty, Trường học, Quán quen, Quán ăn, Tham quan, Bãi xe, Điểm yêu thích.
-- **Tìm kiếm từ xa**: Tìm kiếm địa điểm theo tên, địa chỉ hoặc toạ độ GPS (hỗ trợ OpenMap, Google Geocoding, OSM Nominatim và dữ liệu 63 tỉnh offline) để ghim trước mà không cần đang có mặt tại địa điểm đó.
+- **Tìm kiếm từ xa**: Tìm kiếm địa điểm theo tên, địa chỉ hoặc toạ độ GPS (hỗ trợ OpenMap, Google Geocoding, OSM Nominatim và dữ liệu 34 tỉnh/thành offline kèm địa danh cũ) để ghim trước mà không cần đang có mặt tại địa điểm đó.
 
-### 6. Mở Khóa & Xếp Hạng 63 Tỉnh/Thành Việt Nam
-- Bộ toạ độ tham chiếu ngoại tuyến 63 tỉnh/thành (`VietnamProvinces.provinceForCoordinate`).
-- **Phân bổ km cho mọi tỉnh đi qua**: Các chuyến đi xuyên tỉnh (ví dụ từ TP. Hồ Chí Minh đi Lâm Đồng qua Bình Dương, Đồng Nai) sẽ tự động chia nhỏ từng mét đường và cộng số km/chuyến đi cho **toàn bộ các tỉnh trên lộ trình**.
+### 6. Mở Khóa & Xếp Hạng 34 Tỉnh/Thành Việt Nam
+- Bộ toạ độ tham chiếu ngoại tuyến phủ kín cả nước theo chuẩn 34 tỉnh/thành phố mới từ 01/07/2025 (`VietnamProvinces.provinceForCoordinate`), hỗ trợ tìm kiếm theo cả tên tỉnh mới và tên tỉnh cũ trước sáp nhập.
+- **Phân bổ km cho mọi tỉnh đi qua**: Các chuyến đi xuyên tỉnh sẽ tự động chia nhỏ từng mét đường và cộng số km/chuyến đi cho **toàn bộ các tỉnh trên lộ trình**.
 - Cấp bậc khám phá theo cự ly từng tỉnh: *Mới Đặt Chân*, *Đã Ghé Thăm*, *Khám Phá Sâu*, *Khám Phá Toàn Diện*.
 
 ### 7. Bộ Sưu Tập Ảnh Gom Thư Mục Theo Địa Điểm
@@ -65,7 +65,7 @@
 | Tab | Tên Màn Hình | Chức Năng Chính |
 | :--- | :--- | :--- |
 | **1** | **Bản Đồ** | Bản đồ trung tâm, nút tròn Play/Stop ghi hành trình, chọn xe, vẽ lộ trình trực tiếp, HUD thời gian thực |
-| **2** | **Khám Phá** | Bảng xếp hạng 63 Tỉnh/Thành Việt Nam, thống kê số km và số chuyến đi qua từng tỉnh |
+| **2** | **Khám Phá** | Bảng xếp hạng 34 Tỉnh/Thành Việt Nam, thống kê số km, số chuyến đi và thông tin tỉnh hợp nhất |
 | **3** | **Ảnh** | Thư mục ảnh khám phá gộp theo địa danh & toạ độ chụp gần nhau, mở Google Photos |
 | **4** | **Thống Kê** | Thống kê khám phá theo tháng, biểu đồ cột ngày di chuyển, chỉ số tổng km và km mới |
 | **5** | **Lịch Sử** | Danh sách hành trình đã lưu, tìm kiếm chuyến đi, xem lại chi tiết & tua lại theo thời gian |
@@ -109,7 +109,7 @@ Trong ứng dụng, nhấn vào biểu tượng bánh răng **Cài đặt** (hi�
 2. **API Keys (Tuỳ chọn)**:
    - *Google Geocoding API Key*: Để dịch ngược địa chỉ bằng dịch vụ Google.
    - *OpenMap / NDAMaps API Key*: Để tải vector tiles và tìm kiếm địa chỉ tiếng Việt qua OpenMap.vn.
-   *(Nếu không nhập key, ứng dụng vẫn hoạt động bình thường với Google Maps Tile tiêu chuẩn, OpenStreetMap và Geocoding ngoại tuyến 63 tỉnh).*
+   *(Nếu không nhập key, ứng dụng vẫn hoạt động bình thường với Google Maps Tile tiêu chuẩn, OpenStreetMap và Geocoding ngoại tuyến 34 tỉnh/thành).*
 3. **Biểu tượng & La bàn**: Chọn phương tiện mặc định, màu xe và công tắc xoay bản đồ theo hướng di chuyển/la bàn điện thoại.
 4. **Vị trí "Nhà" & Chạy ngầm**: Đặt toạ độ nhà, bán kính nhận diện, bật/tắt tự động ghi hành trình khi di chuyển tốc độ cao.
 5. **Cập nhật ứng dụng**: Nhập GitHub Token (nếu dùng private repo) và kiểm tra cập nhật APK mới.

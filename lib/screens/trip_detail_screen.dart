@@ -13,6 +13,7 @@ import '../services/external_map_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/goong_map_widget.dart';
 import '../widgets/metric_card.dart';
+import '../widgets/story_export_sheet.dart';
 
 class TripDetailScreen extends StatefulWidget {
   final String tripId;
@@ -332,6 +333,73 @@ class _TripDetailScreenState extends State<TripDetailScreen> {
         ),
         const SizedBox(height: 12),
 
+        // Story Creator Banner Card
+        Container(
+          margin: const EdgeInsets.only(bottom: 14),
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              colors: [Color(0xFF0F172A), Color(0xFF1E293B)],
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+            ),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.35)),
+            boxShadow: [
+              BoxShadow(
+                color: const Color(0xFF38BDF8).withValues(alpha: 0.12),
+                blurRadius: 10,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(16),
+              onTap: () => _openStoryExportSheet(context),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(9),
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(
+                          colors: [Color(0xFF38BDF8), Color(0xFF818CF8)],
+                        ),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Icon(Icons.auto_awesome, color: Colors.white, size: 20),
+                    ),
+                    const SizedBox(width: 12),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Tạo Video Story & Ảnh Chốt Sổ',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          SizedBox(height: 2),
+                          Text(
+                            'Xuất video 9:16 lộ trình neon & ảnh check-in',
+                            style: TextStyle(color: Colors.white70, fontSize: 11),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Icon(Icons.chevron_right_rounded, color: Color(0xFF38BDF8), size: 22),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+
         // Address info if available
         if (_trip!.startAddress != null || _trip!.endAddress != null)
           Container(
@@ -525,6 +593,11 @@ class _TripDetailScreenState extends State<TripDetailScreen> {
         title: Text(_trip!.title),
         actions: [
           IconButton(
+            icon: const Icon(Icons.movie_creation_outlined, color: AppTheme.primary),
+            tooltip: 'Tạo Video & Ảnh Chốt Sổ',
+            onPressed: () => _openStoryExportSheet(context),
+          ),
+          IconButton(
             icon: const Icon(Icons.delete_outline, color: Colors.red),
             tooltip: 'Xoá chuyến đi',
             onPressed: () => _confirmDelete(context),
@@ -635,6 +708,16 @@ class _TripDetailScreenState extends State<TripDetailScreen> {
           ),
         ],
       ),
+    );
+  }
+
+  void _openStoryExportSheet(BuildContext context) {
+    if (_trip == null) return;
+    StoryExportSheet.show(
+      context,
+      trip: _trip!,
+      points: _trip!.points,
+      waypoints: _trip!.waypoints,
     );
   }
 }

@@ -103,16 +103,17 @@ class _ProvinceRankingScreenState extends State<ProvinceRankingScreen> with Sing
   Widget build(BuildContext context) {
     final tripProvider = Provider.of<TripProvider>(context);
     final allRankings = tripProvider.getProvinceRankings();
+    const totalProvinces = VietnamProvinces.totalProvinces;
     final exploredCount = tripProvider.exploredProvinceCount;
     final totalKm = tripProvider.totalExploredKm;
-    final progress = exploredCount / 63.0;
+    final progress = exploredCount / totalProvinces;
 
     final exploredList = allRankings.where((p) => p.distanceKm > 0 || p.traveledKm > 0 || p.tripCount > 0).toList();
     final unvisitedList = allRankings.where((p) => p.distanceKm == 0 && p.traveledKm == 0 && p.tripCount == 0).toList();
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Khám phá 63 Tỉnh/Thành'),
+        title: const Text('Khám phá $totalProvinces Tỉnh/Thành'),
         actions: [
           IconButton(
             icon: const Icon(Icons.settings_outlined),
@@ -132,8 +133,8 @@ class _ProvinceRankingScreenState extends State<ProvinceRankingScreen> with Sing
           indicatorColor: AppTheme.primary,
           tabs: [
             Tab(text: 'Đã đến ($exploredCount)'),
-            const Tab(text: 'Tất cả (63)'),
-            Tab(text: 'Chưa đến (${63 - exploredCount})'),
+            const Tab(text: 'Tất cả ($totalProvinces)'),
+            Tab(text: 'Chưa đến (${totalProvinces - exploredCount})'),
           ],
         ),
       ),
@@ -199,7 +200,7 @@ class _ProvinceRankingScreenState extends State<ProvinceRankingScreen> with Sing
                 ),
                 const SizedBox(height: 14),
                 Text(
-                  '$exploredCount / 63 Tỉnh / Thành phố',
+                  '$exploredCount / $totalProvinces Tỉnh / Thành phố',
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 24,
@@ -225,7 +226,7 @@ class _ProvinceRankingScreenState extends State<ProvinceRankingScreen> with Sing
                       style: const TextStyle(color: Colors.white70, fontSize: 12),
                     ),
                     Text(
-                      'Còn ${63 - exploredCount} tỉnh cần chinh phục',
+                      'Còn ${totalProvinces - exploredCount} tỉnh cần chinh phục',
                       style: const TextStyle(color: Colors.amberAccent, fontSize: 12),
                     ),
                   ],
@@ -269,7 +270,7 @@ class _ProvinceRankingScreenState extends State<ProvinceRankingScreen> with Sing
             child: TextField(
               controller: _searchController,
               decoration: InputDecoration(
-                hintText: 'Tìm kiếm tỉnh / thành phố...',
+                hintText: 'Tìm tỉnh / thành phố (hoặc tên tỉnh cũ)...',
                 prefixIcon: const Icon(Icons.search, size: 20),
                 suffixIcon: _searchQuery.isNotEmpty
                     ? IconButton(
@@ -317,7 +318,7 @@ class _ProvinceRankingScreenState extends State<ProvinceRankingScreen> with Sing
   Widget _buildProvinceList(List<ProvinceStats> sourceList, {bool isUnvisited = false}) {
     final list = _searchQuery.isEmpty
         ? sourceList
-        : sourceList.where((p) => p.provinceName.toLowerCase().contains(_searchQuery)).toList();
+        : sourceList.where((p) => VietnamProvinces.matchesSearch(p.provinceName, _searchQuery)).toList();
 
     if (list.isEmpty) {
       return Center(
@@ -389,6 +390,17 @@ class _ProvinceRankingScreenState extends State<ProvinceRankingScreen> with Sing
                           ],
                         ],
                       ),
+                      if (VietnamProvinces.mergedSubtitle(p.provinceName) != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2),
+                          child: Text(
+                            VietnamProvinces.mergedSubtitle(p.provinceName)!,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Theme.of(context).textTheme.bodySmall?.color?.withValues(alpha: 0.58),
+                            ),
+                          ),
+                        ),
                       const SizedBox(height: 4),
                       if (isExplored) ...[
                         Text(

@@ -1,6 +1,7 @@
 import 'dart:math';
 import 'package:exif/exif.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ban_do_hanh_trinh/models/group_ride.dart';
 import 'package:ban_do_hanh_trinh/models/monthly_stats.dart';
 import 'package:ban_do_hanh_trinh/models/pinned_place.dart';
 import 'package:ban_do_hanh_trinh/models/province_stats.dart';
@@ -15,12 +16,14 @@ import 'package:ban_do_hanh_trinh/services/companion_quotes.dart';
 import 'package:ban_do_hanh_trinh/services/compass_service.dart';
 import 'package:ban_do_hanh_trinh/services/exploration_calculator.dart';
 import 'package:ban_do_hanh_trinh/services/goong_service.dart';
+import 'package:ban_do_hanh_trinh/services/group_crypto_service.dart';
 import 'package:ban_do_hanh_trinh/services/location_service.dart';
 import 'package:ban_do_hanh_trinh/services/nearby_places_service.dart';
 import 'package:ban_do_hanh_trinh/services/offline_map_service.dart';
 import 'package:ban_do_hanh_trinh/services/openmap_service.dart';
 import 'package:ban_do_hanh_trinh/services/photo_discovery_service.dart';
 import 'package:ban_do_hanh_trinh/services/place_search_service.dart';
+import 'package:ban_do_hanh_trinh/services/recap_card_service.dart';
 
 void main() {
   group('Trip & TrackPoint Models Test', () {
@@ -149,25 +152,43 @@ void main() {
       expect(fromMapStay.address, 'Hồ Hoàn Kiếm, Hà Nội');
     });
 
-    test('VietnamProvinces matches provinces correctly', () {
-      expect(VietnamProvinces.allProvinces.length, 63);
+    test('VietnamProvinces matches 34 post-2025 provinces and former merged aliases correctly', () {
+      expect(VietnamProvinces.totalProvinces, 34);
+      expect(VietnamProvinces.allProvinces.length, 34);
 
       final hanoi = VietnamProvinces.matchProvince(21.0285, 105.8542, 'Hà Nội, Việt Nam');
       expect(hanoi, 'Hà Nội');
 
       final danang = VietnamProvinces.matchProvince(16.06, 108.24, 'Đà Nẵng');
       expect(danang, 'Đà Nẵng');
+      // Hội An (Quảng Nam cũ -> Đà Nẵng)
+      expect(VietnamProvinces.matchProvince(15.880, 108.330, null), 'Đà Nẵng');
 
       final saigon = VietnamProvinces.matchProvince(10.77, 106.69, 'Quận 1, TP. Hồ Chí Minh');
       expect(saigon, 'TP. Hồ Chí Minh');
 
-      // Southern & Central Highlands provincial coordinate resolution
-      expect(VietnamProvinces.matchProvince(10.980, 106.652, null), 'Bình Dương');
+      // Merged provinces resolution (Nghị quyết 202/2025/QH15)
+      // Bình Dương cũ & Bà Rịa - Vũng Tàu cũ -> TP. Hồ Chí Minh
+      expect(VietnamProvinces.matchProvince(10.980, 106.652, null), 'TP. Hồ Chí Minh');
+      expect(VietnamProvinces.matchProvince(10.346, 107.084, null), 'TP. Hồ Chí Minh');
+      // Đồng Nai & Bình Phước cũ -> Đồng Nai
       expect(VietnamProvinces.matchProvince(10.957, 106.843, null), 'Đồng Nai');
+      expect(VietnamProvinces.matchProvince(11.535, 106.883, null), 'Đồng Nai');
+      // Lâm Đồng, Đắk Nông cũ & Bình Thuận cũ -> Lâm Đồng
       expect(VietnamProvinces.matchProvince(11.940, 108.458, null), 'Lâm Đồng');
-      expect(VietnamProvinces.matchProvince(11.548, 107.807, null), 'Lâm Đồng');
+      expect(VietnamProvinces.matchProvince(10.928, 108.100, null), 'Lâm Đồng');
+      // Tây Ninh & Long An cũ -> Tây Ninh
       expect(VietnamProvinces.matchProvince(11.310, 106.100, null), 'Tây Ninh');
-      expect(VietnamProvinces.matchProvince(10.535, 106.413, null), 'Long An');
+      expect(VietnamProvinces.matchProvince(10.535, 106.413, null), 'Tây Ninh');
+      // Hà Giang cũ -> Tuyên Quang; Kiên Giang cũ -> An Giang
+      expect(VietnamProvinces.matchProvince(22.820, 104.980, null), 'Tuyên Quang');
+      expect(VietnamProvinces.matchProvince(10.220, 103.960, null), 'An Giang');
+
+      // Text fallback & search by former province names
+      expect(VietnamProvinces.matchProvinceFromText('Tân An, Long An'), 'Tây Ninh');
+      expect(VietnamProvinces.matchProvinceFromText('TP. Huế, Thừa Thiên Huế'), 'TP. Huế');
+      expect(VietnamProvinces.matchesSearch('Tây Ninh', 'long an'), true);
+      expect(VietnamProvinces.matchesSearch('TP. Hồ Chí Minh', 'binh duong'), true);
     });
 
     test('ProvinceStats calculates tier names properly', () {
@@ -868,14 +889,14 @@ void main() {
     });
 
     test('ExplorationCalculator accurately attributes multi-province route to all crossed provinces', () {
-      // Simulate trip from TP.HCM -> Bình Dương -> Đồng Nai -> Lâm Đồng
+      // Simulate trip from Long An cũ (nay là Tây Ninh) -> TP.HCM (gồm Bình Dương cũ) -> Đồng Nai -> Lâm Đồng
       // with realistic dense points (each step ~100m, well within GPS recording tolerance)
       final t0 = DateTime(2026, 11, 24, 6, 0);
 
       final keyNodes = [
+        const [10.535, 106.413], // Tây Ninh (Tân An - Long An cũ)
         const [10.776, 106.700], // TP.HCM (Quận 1)
-        const [10.850, 106.750], // TP.HCM (Thủ Đức)
-        const [10.980, 106.652], // Bình Dương (Thủ Dầu Một)
+        const [10.980, 106.652], // TP.HCM (Thủ Dầu Một - Bình Dương cũ)
         const [10.957, 106.843], // Đồng Nai (Biên Hoà)
         const [11.190, 107.340], // Đồng Nai (Định Quán)
         const [11.548, 107.807], // Lâm Đồng (Bảo Lộc)
@@ -910,11 +931,11 @@ void main() {
       }
       final trip = Trip(
         id: 'cross-1',
-        title: 'Sài Gòn - Đà Lạt',
+        title: 'Tân An - Sài Gòn - Đà Lạt',
         startTime: t0,
         endTime: curTime,
         totalDistance: totalDist,
-        startAddress: 'Quận 1, TP. Hồ Chí Minh',
+        startAddress: 'Tân An, Tây Ninh',
         endAddress: 'Đà Lạt, Lâm Đồng',
         points: pts,
       );
@@ -926,22 +947,140 @@ void main() {
       expect(traveledProv, isNotNull);
       expect(newProv, isNotNull);
 
-      // Must identify ALL 4 provinces along the highway
-      expect(traveledProv!.containsKey('TP. Hồ Chí Minh'), true);
-      expect(traveledProv.containsKey('Bình Dương'), true);
+      // Must identify ALL 4 post-merger provinces along the highway (and merge Bình Dương into TP.HCM)
+      expect(traveledProv!.containsKey('Bình Dương'), false);
+      expect(traveledProv.containsKey('Tây Ninh'), true);
+      expect(traveledProv.containsKey('TP. Hồ Chí Minh'), true);
       expect(traveledProv.containsKey('Đồng Nai'), true);
       expect(traveledProv.containsKey('Lâm Đồng'), true);
 
       // Each crossed province gets actual non-zero meters
+      expect(traveledProv['Tây Ninh']!, greaterThan(1000.0));
       expect(traveledProv['TP. Hồ Chí Minh']!, greaterThan(1000.0));
-      expect(traveledProv['Bình Dương']!, greaterThan(1000.0));
       expect(traveledProv['Đồng Nai']!, greaterThan(1000.0));
       expect(traveledProv['Lâm Đồng']!, greaterThan(1000.0));
 
-      expect(newProv!['TP. Hồ Chí Minh']!, greaterThan(1000.0));
-      expect(newProv['Bình Dương']!, greaterThan(1000.0));
+      expect(newProv!['Tây Ninh']!, greaterThan(1000.0));
+      expect(newProv['TP. Hồ Chí Minh']!, greaterThan(1000.0));
       expect(newProv['Đồng Nai']!, greaterThan(1000.0));
       expect(newProv['Lâm Đồng']!, greaterThan(1000.0));
+    });
+  });
+
+  group('Story & Recap Card Generator Tests', () {
+    testWidgets('RecapCardService renders valid PNG bytes for trip recap card', (tester) async {
+      final trip = Trip(
+        id: 'story-trip-1',
+        title: 'Chinh phục Đèo Hải Vân',
+        startTime: DateTime(2026, 11, 15, 7, 30),
+        endTime: DateTime(2026, 11, 15, 9, 45),
+        totalDistance: 45200.0,
+        newDistance: 38400.0,
+        durationSeconds: 8100,
+        avgSpeed: 5.58,
+        maxSpeed: 16.2,
+        vehicleType: VehicleType.motorbike,
+        startAddress: 'Đà Nẵng',
+        endAddress: 'TP. Huế',
+      );
+
+      final pts = [
+        TrackPoint(tripId: 'story-trip-1', latitude: 16.0748, longitude: 108.2240, timestamp: DateTime(2026, 11, 15, 7, 30)),
+        TrackPoint(tripId: 'story-trip-1', latitude: 16.1280, longitude: 108.1360, timestamp: DateTime(2026, 11, 15, 8, 30)),
+        TrackPoint(tripId: 'story-trip-1', latitude: 16.2500, longitude: 108.0100, timestamp: DateTime(2026, 11, 15, 9, 45)),
+      ];
+
+      final pngBytes = await tester.runAsync(() async {
+        return await RecapCardService.generateRecapCardPng(
+          trip: trip,
+          points: pts,
+          selectedPhotos: [],
+        );
+      });
+
+      expect(pngBytes, isNotNull);
+      expect(pngBytes!.isNotEmpty, true);
+      // Valid PNG header starts with 0x89, 0x50 ('P'), 0x4E ('N'), 0x47 ('G')
+      expect(pngBytes.length, greaterThan(1000));
+      expect(pngBytes[0], 0x89);
+      expect(pngBytes[1], 0x50);
+      expect(pngBytes[2], 0x4E);
+      expect(pngBytes[3], 0x47);
+    });
+  });
+
+  group('Group Ride (Đi Theo Đoàn) & E2EE Tests', () {
+    test('GroupCryptoService encrypts/decrypts with AES-256 + HMAC and hides room code in topic', () {
+      final code = GroupCryptoService.generateRoomCode();
+      expect(code.length, 6);
+      expect(RegExp(r'^[A-Z2-9]{6}$').hasMatch(code), true);
+
+      final ns = GroupCryptoService.deriveTopicNamespace(code);
+      expect(ns.startsWith('bdht/v1/'), true);
+      expect(ns.contains(code), false); // Room code never leaked in topic
+
+      final payload = {
+        'id': 'rider-1',
+        'n': 'Minh',
+        'lat': 10.776889,
+        'lng': 106.700806,
+        'spd': 48.5,
+      };
+      final wire = GroupCryptoService.encryptJson(payload, code);
+      expect(wire.startsWith('v1.'), true);
+      expect(wire.contains('10.776'), false); // Coordinates are opaque ciphertext
+      expect(wire.contains('Minh'), false);
+
+      // Correct room code decrypts identically
+      final decrypted = GroupCryptoService.decryptJson(wire, code);
+      expect(decrypted, isNotNull);
+      expect(decrypted!['n'], 'Minh');
+      expect(decrypted['lat'], closeTo(10.776889, 1e-6));
+
+      // Wrong room code fails authentication cleanly
+      expect(GroupCryptoService.decryptJson(wire, 'WRONG1'), isNull);
+
+      // Tampered ciphertext fails HMAC verification
+      final tampered = '${wire.substring(0, wire.length - 4)}AAAA';
+      expect(GroupCryptoService.decryptJson(tampered, code), isNull);
+    });
+
+    test('GroupMember and GroupAlert serialize and evaluate signal freshness accurately', () {
+      final now = DateTime(2026, 12, 2, 18, 0);
+      final member = GroupMember(
+        memberId: 'm1',
+        displayName: 'Trưởng đoàn',
+        phoneNumber: '0901234567',
+        isHost: true,
+        vehicleType: VehicleType.motorbike,
+        latitude: 11.9404,
+        longitude: 108.4583,
+        speedKmh: 52.3,
+        lastUpdated: now,
+      );
+
+      final restored = GroupMember.fromJson(member.toJson());
+      expect(restored.memberId, 'm1');
+      expect(restored.isHost, true);
+      expect(restored.phoneNumber, '0901234567');
+      expect(restored.speedKmh, closeTo(52.3, 0.1));
+      expect(restored.isSignalFresh(now.add(const Duration(seconds: 60))), true);
+      expect(restored.isSignalFresh(now.add(const Duration(minutes: 3))), false);
+
+      final alert = GroupAlert(
+        id: 'a1',
+        senderId: 'm1',
+        senderName: 'Trưởng đoàn',
+        senderPhone: '0901234567',
+        type: GroupAlertType.sos,
+        latitude: 11.9404,
+        longitude: 108.4583,
+        timestamp: now,
+      );
+      final restoredAlert = GroupAlert.fromJson(alert.toJson());
+      expect(restoredAlert.type, GroupAlertType.sos);
+      expect(restoredAlert.type.isUrgent, true);
+      expect(restoredAlert.senderName, 'Trưởng đoàn');
     });
   });
 }

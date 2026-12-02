@@ -1,13 +1,17 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
+import '../models/group_ride.dart';
 import '../models/vehicle_type.dart';
+import '../providers/group_ride_provider.dart';
 import '../providers/map_settings_provider.dart';
 import '../providers/tracking_provider.dart';
 import '../providers/trip_provider.dart';
 import '../theme/app_theme.dart';
 import '../widgets/add_waypoint_dialog.dart';
 import '../widgets/goong_map_widget.dart';
+import '../widgets/group_ride_sheet.dart';
 import '../widgets/pending_stay_dialog.dart';
 import '../widgets/vehicle_picker_sheet.dart';
 import 'settings_screen.dart';
@@ -27,6 +31,13 @@ class DiscoveryMapScreen extends StatefulWidget {
 
 class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
   bool _showWaypoints = true;
+  MapController? _mapController;
+
+  void _focusMapOn(LatLng target) {
+    try {
+      _mapController?.move(target, 16.0);
+    } catch (_) {}
+  }
 
   String _getExplorerTitle(double totalKm) {
     if (totalKm < 10) return 'Tân Binh Khám Phá';
@@ -198,10 +209,27 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
     final tripProvider = Provider.of<TripProvider>(context);
     final tracking = Provider.of<TrackingProvider>(context);
     final settings = Provider.of<MapSettingsProvider>(context);
+    final group = Provider.of<GroupRideProvider>(context);
     final size = MediaQuery.of(context).size;
     final isCompactLandscape = size.width > size.height && size.height < 520;
 
     final isRecording = tracking.isRecording;
+
+    // Sync live GPS & vehicle changes to Group Ride convoy if currently in a group
+    if (group.isInGroup && tracking.currentPosition != null) {
+      final pos = tracking.currentPosition!;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        group.updateMyLocation(
+          lat: pos.latitude,
+          lng: pos.longitude,
+          speedKmh: (pos.speed < 0 ? 0.0 : pos.speed) * 3.6,
+          heading: tracking.courseHeading ?? (pos.heading >= 0 ? pos.heading : null),
+          vehicleType: settings.vehicleType,
+          vehicleColor: settings.vehicleColor,
+        );
+      });
+    }
 
     // Real-time distance totals (only accumulate active session when recording!)
     final liveUniqueKm =
@@ -318,11 +346,18 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
             explorationRoutes: routes,
             activePoints: isRecording ? tracking.currentPoints : null,
             waypoints: visibleWaypoints,
+            groupMembers: group.isInGroup ? group.otherMembersOnMap : null,
+            onGroupMemberTap: (member) {
+              GroupRideSheet.show(context, onFocusLocation: _focusMapOn);
+            },
+            onMapReady: (ctrl) => _mapController = ctrl,
             hasLiveFix: tracking.hasLiveFix,
             isVehicleMode: isRecording,
             movementHeading: tracking.courseHeading,
             autoFollowUser: isRecording,
-            controlsBottomOffset: isCompactLandscape ? 14.0 : 90.0,
+            controlsBottomOffset: isCompactLandscape
+                ? 14.0
+                : (group.isInGroup ? 138.0 : 90.0),
           ),
 
           // Top Real-Time Summary / Live Status Overlay
@@ -340,8 +375,53 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
                   ),
           ),
 
-          // Notification banners (Pending Stay / Auto-Start / Auto-Stop)
-          if (tracking.pendingStayPoints.isNotEmpty)
+          // Notification banners (Urgent Group SOS / Separation Warning / Pending Stay / Auto-Start / Auto-Stop)
+          if (group.activeAlertBanner != null)
+            Positioned(
+              top: topCardOffset,
+              left: isCompactLandscape ? 12 : 14,
+              right: isCompactLandscape ? null : 14,
+              width: isCompactLandscape ? 340 : null,
+              child: _buildGroupAlertBanner(context, group, group.activeAlertBanner!),
+            )
+          else if (group.isInGroup && group.separationWarnings.isNotEmpty)
+            Positioned(
+              top: topCardOffset,
+              left: isCompactLandscape ? 12 : 14,
+              right: isCompactLandscape ? null : 14,
+              width: isCompactLandscape ? 340 : null,
+              child: GestureDetector(
+                onTap: () => GroupRideSheet.show(context, onFocusLocation: _focusMapOn),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: Colors.redAccent.shade700,
+                    borderRadius: BorderRadius.circular(14),
+                    boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 6)],
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.warning_amber_rounded, color: Colors.white, size: 19),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Cảnh báo lạc đoàn: ${group.separationWarnings.first.member.displayName}'
+                          '${group.separationWarnings.length > 1 ? " (+${group.separationWarnings.length - 1} xe)" : ""}'
+                          '${group.separationWarnings.first.isSignalLost ? " mất sóng GPS!" : " đang tụt xa!"}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                      const Icon(Icons.arrow_forward_ios, color: Colors.white, size: 13),
+                    ],
+                  ),
+                ),
+              ),
+            )
+          else if (tracking.pendingStayPoints.isNotEmpty)
             Positioned(
               top: topCardOffset,
               left: isCompactLandscape ? 12 : 14,
@@ -425,13 +505,22 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
               ),
             ),
 
-          // Minimalist Circular Bottom Controls: Vehicle Picker + Play/Stop (+ Pause & Check-in when recording)
+          // Quick 1-tap Group Alert Strip when in a convoy
+          if (group.isInGroup && !isCompactLandscape)
+            Positioned(
+              bottom: 94,
+              left: 0,
+              right: 0,
+              child: Center(child: _buildQuickGroupAlertStrip(context, group)),
+            ),
+
+          // Minimalist Circular Bottom Controls: Vehicle Picker + Play/Stop + Group Ride (+ Pause & Check-in when recording)
           Positioned(
             bottom: isCompactLandscape ? 14 : 18,
             left: isCompactLandscape ? 14 : 0,
             right: isCompactLandscape ? null : 0,
             child: Center(
-              child: _buildCircularBottomControls(context, tracking, settings),
+              child: _buildCircularBottomControls(context, tracking, settings, group),
             ),
           ),
         ],
@@ -636,10 +725,129 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
     );
   }
 
+  Widget _buildGroupAlertBanner(
+    BuildContext context,
+    GroupRideProvider group,
+    GroupAlert alert,
+  ) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: alert.type.color,
+        borderRadius: BorderRadius.circular(14),
+        boxShadow: const [BoxShadow(color: Colors.black38, blurRadius: 8)],
+      ),
+      child: Row(
+        children: [
+          Icon(alert.type.icon, color: Colors.white, size: 22),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '${alert.senderName} • ${alert.type.label}',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12.5,
+                  ),
+                ),
+                const Text(
+                  'Bấm biểu tượng định vị để xem vị trí đồng đội',
+                  style: TextStyle(color: Colors.white70, fontSize: 10.5),
+                ),
+              ],
+            ),
+          ),
+          if (alert.latitude != 0.0 || alert.longitude != 0.0)
+            IconButton(
+              icon: const Icon(Icons.my_location_rounded, color: Colors.white, size: 19),
+              tooltip: 'Xem vị trí',
+              padding: const EdgeInsets.all(4),
+              constraints: const BoxConstraints(),
+              onPressed: () => _focusMapOn(LatLng(alert.latitude, alert.longitude)),
+            ),
+          if (alert.senderPhone != null && alert.senderPhone!.isNotEmpty)
+            IconButton(
+              icon: const Icon(Icons.call_rounded, color: Colors.white, size: 19),
+              tooltip: 'Gọi điện',
+              padding: const EdgeInsets.all(4),
+              constraints: const BoxConstraints(),
+              onPressed: () => group.callMember(alert.senderPhone!),
+            ),
+          IconButton(
+            icon: const Icon(Icons.close, color: Colors.white70, size: 17),
+            padding: const EdgeInsets.all(4),
+            constraints: const BoxConstraints(),
+            onPressed: group.dismissAlertBanner,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildQuickGroupAlertStrip(BuildContext context, GroupRideProvider group) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0F172A).withValues(alpha: 0.88),
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 8)],
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: GroupAlertType.values.map((type) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 3),
+            child: InkWell(
+              onTap: () {
+                group.sendAlert(type);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text('Đã phát cảnh báo "${type.label}" tới cả đoàn!'),
+                    backgroundColor: type.color,
+                    duration: const Duration(seconds: 2),
+                  ),
+                );
+              },
+              borderRadius: BorderRadius.circular(18),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                decoration: BoxDecoration(
+                  color: type.color.withValues(alpha: 0.22),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: type.color.withValues(alpha: 0.7), width: 1),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(type.icon, color: type.color, size: 14),
+                    const SizedBox(width: 4),
+                    Text(
+                      type.shortLabel,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+
   Widget _buildCircularBottomControls(
     BuildContext context,
     TrackingProvider tracking,
     MapSettingsProvider settings,
+    GroupRideProvider group,
   ) {
     final isRecording = tracking.isRecording;
 
@@ -719,6 +927,76 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
                         color: Colors.white,
                         size: isRecording ? 34 : 38,
                       ),
+              ),
+            ),
+          ),
+
+          const SizedBox(width: 12),
+
+          // Circular Group Ride ("Đi Đoàn") button with live member badge
+          Tooltip(
+            message: group.isInGroup
+                ? 'Đang đi đoàn (${group.roomCode} • ${group.memberCount} xe)'
+                : 'Đi theo đoàn (Tạo / Nhập mã phòng)',
+            child: InkWell(
+              onTap: () => GroupRideSheet.show(context, onFocusLocation: _focusMapOn),
+              customBorder: const CircleBorder(),
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      color: group.isInGroup
+                          ? (group.separationWarnings.isNotEmpty
+                              ? Colors.redAccent.withValues(alpha: 0.18)
+                              : Colors.indigo.withValues(alpha: 0.16))
+                          : Colors.grey.withValues(alpha: 0.12),
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: group.isInGroup
+                            ? (group.separationWarnings.isNotEmpty
+                                ? Colors.redAccent
+                                : Colors.indigo)
+                            : Colors.grey.shade500,
+                        width: 2,
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.groups_rounded,
+                      color: group.isInGroup
+                          ? (group.separationWarnings.isNotEmpty
+                              ? Colors.redAccent
+                              : Colors.indigo)
+                          : Colors.grey.shade700,
+                      size: 23,
+                    ),
+                  ),
+                  if (group.isInGroup)
+                    Positioned(
+                      right: -3,
+                      top: -3,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: group.separationWarnings.isNotEmpty
+                              ? Colors.redAccent
+                              : Colors.green,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: Colors.white, width: 1.5),
+                        ),
+                        child: Text(
+                          '${group.memberCount}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ),
           ),

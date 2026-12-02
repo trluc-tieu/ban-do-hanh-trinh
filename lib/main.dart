@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:provider/provider.dart';
+import 'providers/group_ride_provider.dart';
 import 'providers/map_settings_provider.dart';
 import 'providers/tracking_provider.dart';
 import 'providers/trip_provider.dart';
@@ -33,6 +34,7 @@ class BanDoHanhTrinhApp extends StatelessWidget {
         ChangeNotifierProvider(create: (_) => MapSettingsProvider()),
         ChangeNotifierProvider(create: (_) => TrackingProvider()),
         ChangeNotifierProvider(create: (_) => TripProvider()),
+        ChangeNotifierProvider(create: (_) => GroupRideProvider()),
       ],
       child: MaterialApp(
         title: 'Bản Đồ Hành Trình',
