@@ -16,6 +16,7 @@ class GroupMqttService {
   String _roomCode = '';
   String _namespace = '';
   String _activeHost = MqttBrokerConfig.defaultPublicHost;
+  String? _lastError;
 
   final _memberController = StreamController<GroupMember>.broadcast();
   final _memberLeftController = StreamController<String>.broadcast();
@@ -32,14 +33,20 @@ class GroupMqttService {
   bool get isConnected =>
       _client?.connectionStatus?.state == MqttConnectionState.connected;
   String get activeHost => _activeHost;
+  String? get lastError => _lastError;
 
-  /// Connects to the configured MQTT broker (with automatic public fallback if using default).
+  /// Connects to the configured MQTT broker.
+  /// When using the default public broker, automatically tries multiple transports
+  /// (TLS 8883 -> WebSocket Secure 8084 -> HiveMQ TLS 8883 -> TCP 1883) so
+  /// restrictive Wi-Fi routers/hotspots that block port 8883 still connect seamlessly.
+  /// All payloads remain end-to-end encrypted with AES-256 + HMAC-SHA256 regardless of transport.
   Future<bool> connect({
     required String roomCode,
     required String memberId,
     required MqttBrokerConfig brokerConfig,
   }) async {
     await disconnect();
+    _lastError = null;
 
     _roomCode = GroupCryptoService.normalizeRoomCode(roomCode);
     _namespace = GroupCryptoService.deriveTopicNamespace(_roomCode);
@@ -51,31 +58,63 @@ class GroupMqttService {
       host: primaryHost,
       port: primaryPort,
       useTls: brokerConfig.useTls,
+      useWebSocket: false,
       username: brokerConfig.username.trim(),
       password: brokerConfig.password,
       memberId: memberId,
     );
     if (ok) return true;
 
-    // If using default public broker, transparently try secondary public broker
+    // If using default public broker, try alternative ports/transports (WSS & fallback broker)
     if (!brokerConfig.isCustomBroker &&
         primaryHost == MqttBrokerConfig.defaultPublicHost) {
-      return await _tryConnectHost(
-        host: MqttBrokerConfig.fallbackPublicHost,
-        port: MqttBrokerConfig.defaultTlsPort,
-        useTls: true,
-        username: '',
-        password: '',
-        memberId: memberId,
-      );
+      final fallbacks = <({String host, String displayHost, int port, bool tls, bool ws})>[
+        (
+          host: 'wss://broker.emqx.io/mqtt',
+          displayHost: 'broker.emqx.io (WSS)',
+          port: 8084,
+          tls: true,
+          ws: true,
+        ),
+        (
+          host: MqttBrokerConfig.fallbackPublicHost,
+          displayHost: MqttBrokerConfig.fallbackPublicHost,
+          port: MqttBrokerConfig.defaultTlsPort,
+          tls: true,
+          ws: false,
+        ),
+        (
+          host: MqttBrokerConfig.defaultPublicHost,
+          displayHost: '${MqttBrokerConfig.defaultPublicHost}:1883',
+          port: 1883,
+          tls: false,
+          ws: false,
+        ),
+      ];
+
+      for (final fb in fallbacks) {
+        final fbOk = await _tryConnectHost(
+          host: fb.host,
+          displayHost: fb.displayHost,
+          port: fb.port,
+          useTls: fb.tls,
+          useWebSocket: fb.ws,
+          username: '',
+          password: '',
+          memberId: memberId,
+        );
+        if (fbOk) return true;
+      }
     }
     return false;
   }
 
   Future<bool> _tryConnectHost({
     required String host,
+    String? displayHost,
     required int port,
     required bool useTls,
+    required bool useWebSocket,
     required String username,
     required String password,
     required String memberId,
@@ -86,12 +125,14 @@ class GroupMqttService {
       final client = MqttServerClient.withPort(host, clientId, port);
       client.logging(on: false);
       client.keepAlivePeriod = 25;
-      client.connectTimeoutPeriod = 8000;
+      client.connectTimeoutPeriod = 5000;
       client.autoReconnect = true;
       client.resubscribeOnAutoReconnect = true;
       client.setProtocolV311();
 
-      if (useTls) {
+      if (useWebSocket) {
+        client.useWebSocket = true;
+      } else if (useTls) {
         client.secure = true;
         client.securityContext = SecurityContext.defaultContext;
       }
@@ -122,9 +163,10 @@ class GroupMqttService {
       }
       client.connectionMessage = connMessage;
 
-      await client.connect().timeout(const Duration(seconds: 9));
+      await client.connect().timeout(const Duration(seconds: 6));
 
       if (client.connectionStatus?.state != MqttConnectionState.connected) {
+        _lastError = 'state=${client.connectionStatus?.state}, rc=${client.connectionStatus?.returnCode}';
         try {
           client.disconnect();
         } catch (_) {}
@@ -132,7 +174,8 @@ class GroupMqttService {
       }
 
       _client = client;
-      _activeHost = host;
+      _activeHost = displayHost ?? host;
+      _lastError = null;
 
       // Subscribe to all encrypted sub-topics of this hashed room namespace
       client.subscribe('$_namespace/#', MqttQos.atLeastOnce);
@@ -142,7 +185,8 @@ class GroupMqttService {
         _connectionController.add(true);
       }
       return true;
-    } catch (_) {
+    } catch (e) {
+      _lastError = e.toString();
       return false;
     }
   }

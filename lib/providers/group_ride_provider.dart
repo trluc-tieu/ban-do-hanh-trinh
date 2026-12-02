@@ -281,7 +281,10 @@ class GroupRideProvider with ChangeNotifier {
     if (!ok) {
       _isConnecting = false;
       _isConnected = false;
-      _lastError = 'Không thể kết nối máy chủ MQTT. Hãy kiểm tra sóng 4G hoặc cấu hình Broker trong Cài đặt.';
+      final detail = _mqtt.lastError;
+      _lastError =
+          'Không thể kết nối máy chủ MQTT. Kiểm tra lại kết nối Wi-Fi / 4G hoặc cấu hình Broker trong Cài đặt.'
+          '${detail != null && detail.isNotEmpty ? "\n($detail)" : ""}';
       notifyListeners();
       return false;
     }
