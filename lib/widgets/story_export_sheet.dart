@@ -7,6 +7,7 @@ import '../models/waypoint.dart';
 import '../services/external_map_service.dart';
 import '../services/recap_card_service.dart';
 import '../services/story_video_service.dart';
+import 'info_help_button.dart';
 
 class StoryExportSheet extends StatefulWidget {
   final Trip trip;
@@ -249,6 +250,16 @@ class _StoryExportSheetState extends State<StoryExportSheet> {
                         ),
                       ],
                     ),
+                  ),
+                  const InfoHelpButton(
+                    title: 'Tạo Video Story & Ảnh Chốt Sổ',
+                    description:
+                        'Xuất video dọc 9:16 (720x1280) mô phỏng xe lướt vệt sáng neon, tự popup ảnh check-in theo lộ trình và kết thúc bằng Ảnh Chốt Sổ (1080x1920 PNG).',
+                    tips: [
+                      'Video & ảnh tự lưu vào Thư viện thiết bị (Movies / Pictures) để đăng TikTok, Reels, Story Zalo.',
+                      'Chọn "Tắt âm" nếu bạn muốn tự ghép nhạc thịnh hành trên TikTok/Reels.',
+                    ],
+                    iconColor: Colors.white70,
                   ),
                   IconButton(
                     icon: const Icon(Icons.close_rounded, color: Colors.white70),

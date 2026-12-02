@@ -16,6 +16,7 @@ import '../services/offline_map_service.dart';
 import '../services/openmap_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/home_picker_dialog.dart';
+import '../widgets/info_help_button.dart';
 import '../widgets/offline_map_preload_dialog.dart';
 import '../widgets/pinned_place_dialog.dart';
 import '../widgets/vehicle_picker_sheet.dart';
@@ -622,7 +623,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 20),
 
           // Section: Home Pin ("Nhà")
-          _sectionHeader('ĐỊA ĐIỂM "NHÀ" (HOME PIN)', Icons.home_rounded),
+          _sectionHeader(
+            'ĐỊA ĐIỂM "NHÀ"',
+            Icons.home_rounded,
+            help: const InfoHelpButton(
+              title: 'Vị trí "Nhà"',
+              description:
+                  'Khi ghim vị trí Nhà và đặt bán kính nhận diện, các chuyến đi bắt đầu hoặc kết thúc trong phạm vi này sẽ tự động gắn nhãn "Nhà" thay cho địa chỉ dài.',
+            ),
+          ),
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -631,11 +640,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 children: [
                   Text(
                     settings.hasHome
-                        ? 'Đã ghim vị trí Nhà: ${settings.homeLat!.toStringAsFixed(5)}, ${settings.homeLng!.toStringAsFixed(5)} (Bán kính ${settings.homeRadiusMeters}m)'
-                        : 'Chưa thiết lập vị trí Nhà. Khi ghim Nhà, các chuyến đi bắt đầu hoặc kết thúc gần Nhà sẽ tự động ghi nhận tại Nhà.',
+                        ? 'Đã ghim: ${settings.homeLat!.toStringAsFixed(5)}, ${settings.homeLng!.toStringAsFixed(5)} (${settings.homeRadiusMeters}m)'
+                        : 'Chưa ghim vị trí Nhà',
                     style: TextStyle(
-                      fontSize: 12.5,
-                      color: settings.hasHome ? const Color(0xFFB45309) : Colors.black87,
+                      fontSize: 13,
+                      color: settings.hasHome ? const Color(0xFFB45309) : Colors.grey,
                       fontWeight: settings.hasHome ? FontWeight.w600 : FontWeight.normal,
                     ),
                   ),
@@ -723,7 +732,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 20),
 
           // Section: Custom Pinned Places (Công ty, Quán quen, Trường học...)
-          _sectionHeader('ĐỊA ĐIỂM ĐÃ GHIM KHÁC (CÔNG TY, QUÁN QUEN...)', Icons.add_location_alt_rounded),
+          _sectionHeader(
+            'ĐỊA ĐIỂM ĐÃ GHIM',
+            Icons.add_location_alt_rounded,
+            help: const InfoHelpButton(
+              title: 'Địa điểm đã ghim',
+              description:
+                  'Ghim thêm các địa điểm quen thuộc như Công ty, Trường học, Quán quen với icon riêng. Khi đi hoặc về các điểm này, lịch sử chuyến đi sẽ tự động nhận diện tên địa điểm.',
+              tips: ['Bạn cũng có thể nhấn giữ trực tiếp lên bản đồ để ghim nhanh.'],
+            ),
+          ),
           Consumer2<TripProvider, TrackingProvider>(
             builder: (ctx, tripProvider, tracking, _) {
               final places = tripProvider.pinnedPlaces;
@@ -733,11 +751,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
-                        'Ghim thêm nhiều địa điểm quan trọng với biểu tượng riêng (Công ty, Trường học, Quán quen...). Hành trình đi/về các điểm này cũng tự động ghi tên địa điểm.',
-                        style: TextStyle(fontSize: 12.5, color: Colors.black87),
-                      ),
-                      const SizedBox(height: 12),
                       if (places.isEmpty)
                         Container(
                           width: double.infinity,
@@ -747,8 +760,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             borderRadius: BorderRadius.circular(10),
                           ),
                           child: const Text(
-                            'Chưa có địa điểm ghim nào khác. Bạn có thể bấm nút bên dưới hoặc nhấn giữ trực tiếp lên bản đồ.',
-                            style: TextStyle(fontSize: 12, color: Colors.grey),
+                            'Chưa có địa điểm ghim nào.',
+                            style: TextStyle(fontSize: 12.5, color: Colors.grey),
                           ),
                         )
                       else
@@ -810,43 +823,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 20),
 
           // Section: Offline Map Preload (Tải sẵn bản đồ ngoại tuyến)
-          _sectionHeader('BẢN ĐỒ NGOẠI TUYẾN (DÙNG KHÔNG CẦN INTERNET)', Icons.download_for_offline_rounded),
+          _sectionHeader(
+            'BẢN ĐỒ NGOẠI TUYẾN',
+            Icons.download_for_offline_rounded,
+            help: const InfoHelpButton(
+              title: 'Bản đồ ngoại tuyến',
+              description:
+                  'Tải trước các ô bản đồ theo khu vực hoặc tỉnh/thành phố để xem và thu phóng mượt mà khi đi rừng, leo núi hoặc mất sóng 4G/Wi-Fi.',
+            ),
+          ),
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'Tải sẵn các ô bản đồ khu vực hoặc tỉnh/thành phố để xem và thu phóng khi đi rừng, leo núi, hoặc mất sóng 4G/Wifi.',
-                    style: TextStyle(fontSize: 13, color: Colors.grey),
-                  ),
-                  const SizedBox(height: 14),
                   Container(
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
-                      color: Colors.blue.withOpacity(0.08),
+                      color: Colors.blue.withValues(alpha: 0.08),
                       borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: Colors.blue.withOpacity(0.2)),
+                      border: Border.all(color: Colors.blue.withValues(alpha: 0.2)),
                     ),
                     child: Row(
                       children: [
-                        const Icon(Icons.sd_storage_outlined, color: Colors.blue, size: 24),
+                        const Icon(Icons.sd_storage_outlined, color: Colors.blue, size: 22),
                         const SizedBox(width: 12),
                         Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const Text(
-                                'Dung lượng bản đồ ngoại tuyến đã lưu:',
-                                style: TextStyle(fontSize: 11.5, color: Colors.grey),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                '$_offlineTileCount ô bản đồ (${_formatBytes(_offlineTileBytes)})',
-                                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.blue),
-                              ),
-                            ],
+                          child: Text(
+                            'Đã lưu: $_offlineTileCount ô (${_formatBytes(_offlineTileBytes)})',
+                            style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold, color: Colors.blue),
                           ),
                         ),
                       ],
@@ -948,19 +954,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 20),
 
           // Section: Background Auto-Tracking
-          _sectionHeader('THEO DÕI CHẠY NGẦM & TỰ ĐỘNG GHI', Icons.directions_run_rounded),
+          _sectionHeader(
+            'TỰ ĐỘNG GHI CHẠY NGẦM',
+            Icons.directions_run_rounded,
+            help: const InfoHelpButton(
+              title: 'Theo dõi chạy ngầm & Tự động ghi',
+              description:
+                  'Khi di chuyển phạm vi lớn với tốc độ cao liên tục (>= 8 giây và rời khỏi điểm neo đủ xa), ứng dụng sẽ tự động mở hành trình mới.',
+              tips: [
+                'Bộ lọc chống nhiễu giúp không nhận nhầm khi đứng yên trong nhà hoặc đi bộ quanh một chỗ.',
+              ],
+            ),
+          ),
           Card(
             child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
+              padding: const EdgeInsets.symmetric(vertical: 6),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   SwitchListTile(
-                    title: const Text('Tự động tạo hành trình khi chạy ngầm'),
-                    subtitle: const Text(
-                      'Khi di chuyển phạm vi lớn với tốc độ cao liên tục, ứng dụng tự mở hành trình mới (chống nhận nhầm khi đứng yên lệch GPS hoặc đi bộ quanh 1 chỗ)',
-                      style: TextStyle(fontSize: 12),
-                    ),
+                    title: const Text('Tự động tạo hành trình khi chạy ngầm', style: TextStyle(fontSize: 14)),
                     value: settings.backgroundAutoTrack,
                     activeColor: AppTheme.primary,
                     onChanged: (val) => settings.setBackgroundAutoTrack(val),
@@ -972,27 +985,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Container(
-                            padding: const EdgeInsets.all(10),
-                            decoration: BoxDecoration(
-                              color: AppTheme.primary.withValues(alpha: 0.08),
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: const Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Icon(Icons.verified_user_outlined, size: 17, color: AppTheme.primary),
-                                SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    'Bộ lọc thông minh chỉ kích hoạt khi rời khỏi điểm neo đủ xa và duy trì tốc độ cao liên tục >= 8 giây, loại bỏ nhiễu GPS trong nhà và đi bộ quanh 1 khu vực.',
-                                    style: TextStyle(fontSize: 11.5, color: Colors.black87, height: 1.35),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(height: 12),
                           const Text(
                             'Tốc độ tối thiểu kích hoạt:',
                             style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
@@ -1040,19 +1032,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 20),
 
           // Section: Auto Stop when stationary
-          _sectionHeader('TỰ ĐỘNG TẮT GHI KHI DỪNG CHÂN LÂU', Icons.timer_off_outlined),
+          _sectionHeader(
+            'TỰ ĐỘNG TẮT KHI DỪNG LÂU',
+            Icons.timer_off_outlined,
+            help: const InfoHelpButton(
+              title: 'Tự động kết thúc khi dừng lâu',
+              description:
+                  'Nếu bạn ở yên một vị trí quá thời gian đã chọn, ứng dụng sẽ tự lưu và dừng ghi hành trình để tiết kiệm pin.',
+            ),
+          ),
           Card(
             child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
+              padding: const EdgeInsets.symmetric(vertical: 6),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   SwitchListTile(
-                    title: const Text('Tự động kết thúc khi dừng chân lâu'),
-                    subtitle: const Text(
-                      'Tự động lưu và dừng ghi vị trí nếu bạn ở yên một chỗ để tiết kiệm pin',
-                      style: TextStyle(fontSize: 12),
-                    ),
+                    title: const Text('Tự động kết thúc khi dừng chân lâu', style: TextStyle(fontSize: 14)),
                     value: settings.autoStopWhenStationary,
                     activeColor: AppTheme.primary,
                     onChanged: (val) => settings.setAutoStopWhenStationary(val),
@@ -1093,47 +1089,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 20),
 
           // Section: Google Drive & Privacy Backup
-          _sectionHeader('GOOGLE DRIVE CÁ NHÂN & BẢO MẬT', Icons.cloud_sync_outlined),
+          _sectionHeader(
+            'SAO LƯU GOOGLE DRIVE',
+            Icons.cloud_sync_outlined,
+            help: const InfoHelpButton(
+              title: 'Sao lưu Google Drive & Bảo mật',
+              description:
+                  'Dữ liệu vị trí và hành trình chỉ lưu cục bộ trên máy bạn. Khi sao lưu, file JSON được chuyển thẳng tới Google Drive cá nhân của bạn mà không qua bất kỳ máy chủ trung gian nào.',
+            ),
+          ),
           Card(
             child: Padding(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: Colors.green.withOpacity(0.08),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: Colors.green.withOpacity(0.3)),
-                    ),
-                    child: const Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Icon(Icons.shield_outlined, size: 20, color: Colors.green),
-                        SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            'Quyền riêng tư tuyệt đối: Dữ liệu vị trí và hành trình chỉ lưu trong máy của bạn. Khi sao lưu, dữ liệu chuyển thẳng tới Google Drive cá nhân của bạn mà không qua bất kỳ máy chủ trung gian nào của nhà phát triển.',
-                            style: TextStyle(fontSize: 11.5, color: Colors.black87, height: 1.4),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 14),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     leading: Container(
                       padding: const EdgeInsets.all(8),
                       decoration: BoxDecoration(
-                        color: Colors.blue.withOpacity(0.12),
+                        color: Colors.blue.withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(10),
                       ),
                       child: const Icon(Icons.cloud_upload_rounded, color: Colors.blue),
                     ),
-                    title: const Text('Sao lưu lên Google Drive (1 chạm)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-                    subtitle: const Text('Xuất file & mở cửa sổ Google Drive để lưu tự động', style: TextStyle(fontSize: 12)),
+                    title: const Text('Sao lưu lên Google Drive', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+                    trailing: const Icon(Icons.chevron_right_rounded),
                     onTap: () => _handleBackupToDrive(context),
                   ),
                   const Divider(height: 1),
@@ -1142,13 +1124,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     leading: Container(
                       padding: const EdgeInsets.all(8),
                       decoration: BoxDecoration(
-                        color: Colors.teal.withOpacity(0.12),
+                        color: Colors.teal.withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(10),
                       ),
                       child: const Icon(Icons.settings_backup_restore_rounded, color: Colors.teal),
                     ),
-                    title: const Text('Khôi phục dữ liệu từ file sao lưu', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-                    subtitle: const Text('Khôi phục hành trình & điểm khám phá từ file JSON', style: TextStyle(fontSize: 12)),
+                    title: const Text('Khôi phục từ file JSON', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+                    trailing: const Icon(Icons.chevron_right_rounded),
                     onTap: () => _handleRestoreBackup(context),
                   ),
                   const Divider(height: 1),
@@ -1157,13 +1139,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     leading: Container(
                       padding: const EdgeInsets.all(8),
                       decoration: BoxDecoration(
-                        color: Colors.amber.withOpacity(0.12),
+                        color: Colors.amber.withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(10),
                       ),
                       child: const Icon(Icons.add_to_drive_outlined, color: Colors.amber),
                     ),
-                    title: const Text('Mở ứng dụng Google Drive của bạn', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-                    subtitle: const Text('Truy cập thư mục cá nhân trên Google Drive', style: TextStyle(fontSize: 12)),
+                    title: const Text('Mở Google Drive cá nhân', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+                    trailing: const Icon(Icons.open_in_new_rounded, size: 18),
                     onTap: () => ExternalMapService().openGoogleDrivePersonal(),
                   ),
                 ],
@@ -1173,8 +1155,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
           const SizedBox(height: 20),
 
-          // Section: App Update (GitHub Releases)
-          _sectionHeader('ĐI THEO ĐOÀN — MÁY CHỦ MQTT (4G • E2EE)', Icons.groups_rounded),
+          // Section: Group Ride Server
+          _sectionHeader(
+            'ĐI THEO ĐOÀN — MÁY CHỦ',
+            Icons.groups_rounded,
+            help: const InfoHelpButton(
+              title: 'Máy chủ Đi Theo Đoàn (E2EE)',
+              description:
+                  'Mặc định ứng dụng dùng kênh HTTPS 443 miễn phí (hoạt động tốt trên mọi Wi-Fi và 4G). Toàn bộ tọa độ và giọng nói được mã hóa AES-256 đầu-cuối ngay trên điện thoại.',
+              tips: ['Bạn có thể nhập cụm HiveMQ Cloud riêng nếu muốn dùng máy chủ cá nhân.'],
+            ),
+          ),
           Card(
             child: ListTile(
               leading: Container(
@@ -1185,11 +1176,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 child: const Icon(Icons.hub_rounded, color: Colors.indigo),
               ),
-              title: const Text('Máy chủ MQTT / HiveMQ Cloud', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+              title: const Text('Máy chủ MQTT / HiveMQ Cloud', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
               subtitle: Text(
                 settings.mqttBrokerConfig.isCustomBroker
-                    ? 'Đang dùng máy chủ riêng: ${settings.mqttBrokerConfig.effectiveHost}:${settings.mqttBrokerConfig.effectivePort} (AES-256 E2EE)'
-                    : 'Mặc định miễn phí (${settings.mqttBrokerConfig.effectiveHost}:8883) • Mã hóa đầu-cuối AES-256. Chạm để cấu hình HiveMQ Cloud riêng.',
+                    ? 'Riêng: ${settings.mqttBrokerConfig.effectiveHost}:${settings.mqttBrokerConfig.effectivePort}'
+                    : 'Mặc định (HTTPS 443 • AES-256)',
                 style: const TextStyle(fontSize: 12),
               ),
               trailing: const Icon(Icons.edit_outlined, size: 18),
@@ -1199,7 +1190,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
           const SizedBox(height: 20),
 
-          _sectionHeader('CẬP NHẬT ỨNG DỤNG', Icons.system_update_rounded),
+          _sectionHeader(
+            'CẬP NHẬT ỨNG DỤNG',
+            Icons.system_update_rounded,
+            help: const InfoHelpButton(
+              title: 'Cập nhật tự động qua GitHub',
+              description:
+                  'Kiểm tra phiên bản APK mới nhất từ GitHub Releases và mở trình cài đặt trực tiếp. Chỉ cần nhập GitHub Token nếu kho lưu trữ ở chế độ Riêng tư (Private).',
+            ),
+          ),
           Card(
             child: Column(
               children: [
@@ -1212,9 +1211,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     child: const Icon(Icons.system_update_rounded, color: AppTheme.primary),
                   ),
-                  title: const Text('Kiểm tra cập nhật', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                  title: const Text('Kiểm tra cập nhật', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
                   subtitle: Text(
-                    'Phiên bản hiện tại: ${_currentVersionLabel.isEmpty ? '...' : _currentVersionLabel}. Có bản mới sẽ hỏi tải về và tự mở trình cài đặt.',
+                    'Hiện tại: ${_currentVersionLabel.isEmpty ? '...' : _currentVersionLabel}',
                     style: const TextStyle(fontSize: 12),
                   ),
                   trailing: const Icon(Icons.arrow_forward_ios, size: 14),
@@ -1223,9 +1222,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.key_rounded, color: Colors.orange),
-                  title: const Text('GitHub Token (kho riêng tư)', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                  title: const Text('GitHub Token (Private)', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
                   subtitle: Text(
-                    settings.githubUpdateToken.isEmpty ? 'Chưa nhập — cần nếu kho GitHub ở chế độ Private' : 'Đã lưu token cập nhật',
+                    settings.githubUpdateToken.isEmpty ? 'Chưa nhập' : 'Đã lưu token',
                     style: const TextStyle(fontSize: 12),
                   ),
                   trailing: const Icon(Icons.edit_outlined, size: 18),
@@ -1267,22 +1266,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _sectionHeader(String title, IconData icon) {
+  Widget _sectionHeader(String title, IconData icon, {InfoHelpButton? help}) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+      padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
       child: Row(
         children: [
           Icon(icon, size: 16, color: AppTheme.primary),
           const SizedBox(width: 6),
-          Text(
-            title,
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.bold,
-              color: AppTheme.primary,
-              letterSpacing: 0.5,
+          Expanded(
+            child: Text(
+              title,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+                color: AppTheme.primary,
+                letterSpacing: 0.5,
+              ),
             ),
           ),
+          if (help != null) help,
         ],
       ),
     );

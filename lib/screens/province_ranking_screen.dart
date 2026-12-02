@@ -4,6 +4,7 @@ import '../models/province_stats.dart';
 import '../providers/trip_provider.dart';
 import '../services/companion_quotes.dart';
 import '../theme/app_theme.dart';
+import '../widgets/info_help_button.dart';
 import 'settings_screen.dart';
 
 class ProvinceRankingScreen extends StatefulWidget {
@@ -115,6 +116,15 @@ class _ProvinceRankingScreenState extends State<ProvinceRankingScreen> with Sing
       appBar: AppBar(
         title: const Text('Khám phá $totalProvinces Tỉnh/Thành'),
         actions: [
+          const InfoHelpButton(
+            title: 'Xếp hạng 34 Tỉnh/Thành',
+            description:
+                'Danh sách áp dụng chuẩn 34 đơn vị hành chính cấp tỉnh (6 TP trực thuộc TW + 28 tỉnh) theo Nghị quyết 202/2025/QH15.',
+            tips: [
+              'Đi xuyên tỉnh sẽ tự động chia mét đường và cộng km cho mọi tỉnh bạn đi qua.',
+              'Có thể tìm kiếm theo cả tên tỉnh mới lẫn tên tỉnh cũ trước sáp nhập.',
+            ],
+          ),
           IconButton(
             icon: const Icon(Icons.settings_outlined),
             tooltip: 'Cài đặt',

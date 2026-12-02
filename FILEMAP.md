@@ -88,7 +88,8 @@
 - `lib/services/photo_discovery_service.dart` — Đọc thẻ EXIF GPS từ file ảnh chuyển sang độ thập phân và gom nhóm ảnh thành thư mục (`PhotoFolderCluster`, `groupPhotosIntoFolders`) theo tên địa điểm hoặc bán kính lân cận `250m`.
 - `lib/services/external_map_service.dart` — Mở toạ độ ra ứng dụng Google Maps, thư viện ảnh máy hoặc tìm ảnh theo ngày/vị trí trên Google Photos.
 
-### 2.6. Thành phần giao diện tái sử dụng (`lib/widgets/` — 17 files)
+### 2.6. Thành phần giao diện tái sử dụng (`lib/widgets/` — 18 files)
+- `lib/widgets/info_help_button.dart` — `InfoHelpButton`: nút dấu `(?)` chuẩn hóa hiển thị hộp thoại giải thích chi tiết từng tính năng (progressive disclosure), giúp màn hình chính tinh gọn.
 - `lib/widgets/group_ride_sheet.dart` — Bottom sheet tạo/tham gia phòng đoàn bằng mã 6 ký tự, sao chép/chia sẻ mã, chỉnh ngưỡng báo lạc đoàn (Host), xem danh sách thành viên, bay tới vị trí, gọi SĐT và gửi cảnh báo nhanh.
 - `lib/widgets/story_export_sheet.dart` — Bottom sheet modal chọn ảnh check-in, chọn âm thanh nền (Chill Acoustic, Upbeat Travel, Tắt âm), thanh tiến trình xuất video & nút chia sẻ ngay (Video MP4 + Ảnh) sang TikTok, Reels, Story Facebook & Zalo.
 - `lib/widgets/app_update_dialog.dart` — `AppUpdateDialog.checkAndPrompt()`: hộp thoại kiểm tra cập nhật, hỏi tải về, thanh tiến trình, tự gọi trình cài đặt; hộp nhập GitHub token khi repo private.

@@ -10,6 +10,7 @@ import '../providers/group_ride_provider.dart';
 import '../providers/map_settings_provider.dart';
 import '../providers/tracking_provider.dart';
 import '../theme/app_theme.dart';
+import 'info_help_button.dart';
 
 /// Bottom sheet for creating/joining a Group Ride convoy, viewing live members,
 /// tuning separation alerts, sending quick alerts, and 1-tap calling teammates.
@@ -217,6 +218,16 @@ class _GroupRideSheetState extends State<GroupRideSheet> {
                       ],
                     ),
                   ),
+                  const InfoHelpButton(
+                    title: 'Đi Theo Đoàn & Bảo mật E2EE',
+                    description:
+                        'Chia sẻ vị trí trực tiếp theo thời gian thực qua mạng Wi-Fi hoặc 4G mà không cần thuê máy chủ riêng.',
+                    tips: [
+                      'Mọi tọa độ, tên, SĐT và giọng nói được mã hóa AES-256-CBC + HMAC-SHA256 ngay trên máy.',
+                      'Máy chủ chỉ chuyển tiếp trên RAM, không lưu lịch sử và không đọc được vị trí của bạn.',
+                      'Chạm 1 lần nút Nói trên bản đồ để mở bộ đàm — tự ngắt sau ~1.6 giây ngừng nói.',
+                    ],
+                  ),
                   IconButton(
                     icon: const Icon(Icons.close_rounded),
                     onPressed: () => Navigator.pop(context),
@@ -418,12 +429,6 @@ class _GroupRideSheetState extends State<GroupRideSheet> {
               ),
             ],
           ),
-        ),
-
-        const SizedBox(height: 12),
-        const Text(
-          '🔒 Mọi tọa độ được mã hóa AES-256 trên máy trước khi gửi. Máy chủ Broker chỉ chuyển tiếp trên RAM, không lưu lịch sử và không đọc được vị trí của bạn.',
-          style: TextStyle(fontSize: 11, color: Colors.grey, height: 1.35),
         ),
       ],
     );
@@ -690,18 +695,29 @@ class _GroupRideSheetState extends State<GroupRideSheet> {
           );
         }),
 
-        // Walkie-Talkie (1-Tap Hands-Free Auto-Stop) & Auto-play toggle
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          dense: true,
-          secondary: Icon(
-            group.autoPlayVoice ? Icons.volume_up_rounded : Icons.volume_off_rounded,
-            color: group.autoPlayVoice ? AppTheme.primary : Colors.grey,
-          ),
-          title: const Text('Tự phát bộ đàm qua loa / tai nghe', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-          subtitle: const Text('Chạm nút 🎙️ Nói 1 lần, tự ngắt sau ~1.6s ngừng nói', style: TextStyle(fontSize: 11)),
-          value: group.autoPlayVoice,
-          onChanged: group.setAutoPlayVoice,
+        // Walkie-Talkie Auto-play toggle with (?) info
+        Row(
+          children: [
+            Expanded(
+              child: SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                secondary: Icon(
+                  group.autoPlayVoice ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+                  color: group.autoPlayVoice ? AppTheme.primary : Colors.grey,
+                ),
+                title: const Text('Tự phát bộ đàm', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                value: group.autoPlayVoice,
+                onChanged: group.setAutoPlayVoice,
+              ),
+            ),
+            const InfoHelpButton(
+              title: 'Bộ đàm 1-chạm rảnh tay',
+              description:
+                  'Chạm 1 lần nút Nói trên bản đồ để bắt đầu nói. Sau khi bạn dứt câu ~1.6 giây, bộ đàm sẽ tự ngắt và gửi ngay cho cả đoàn.',
+              tips: ['Khi bật "Tự phát bộ đàm", tin nhắn thoại mới sẽ tự phát qua loa ngoài hoặc tai nghe Bluetooth.'],
+            ),
+          ],
         ),
 
         if (group.recentVoices.isNotEmpty) ...[
