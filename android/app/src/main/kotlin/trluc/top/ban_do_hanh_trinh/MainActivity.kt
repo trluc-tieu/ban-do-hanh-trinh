@@ -86,6 +86,67 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        val audioChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "trluc.top/group_audio")
+        audioChannel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getBatteryLevel" -> {
+                        result.success(GroupAudioHelper.getBatteryLevel(applicationContext))
+                    }
+
+                    "startRecording" -> {
+                        val started = GroupAudioHelper.startRecording(applicationContext) { bytes, durationMs ->
+                            if (bytes != null) {
+                                audioChannel.invokeMethod(
+                                    "onPttAutoStopped",
+                                    mapOf("bytes" to bytes, "durationMs" to durationMs)
+                                )
+                            } else {
+                                audioChannel.invokeMethod("onPttAutoStopped", null)
+                            }
+                        }
+                        result.success(started)
+                    }
+
+                    "stopRecording" -> {
+                        Thread {
+                            val data = GroupAudioHelper.stopRecording()
+                            runOnUiThread {
+                                if (data != null) {
+                                    result.success(
+                                        mapOf(
+                                            "bytes" to data.first,
+                                            "durationMs" to data.second
+                                        )
+                                    )
+                                } else {
+                                    result.success(null)
+                                }
+                            }
+                        }.start()
+                    }
+
+                    "playAudioBytes" -> {
+                        val bytes = call.argument<ByteArray>("bytes")
+                        if (bytes == null || bytes.isEmpty()) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        GroupAudioHelper.playAudioBytes(applicationContext, bytes) {
+                            runOnUiThread {
+                                result.success(true)
+                            }
+                        }
+                    }
+
+                    "stopPlayback" -> {
+                        GroupAudioHelper.stopPlayback()
+                        result.success(true)
+                    }
+
+                    else -> result.notImplemented()
+                }
+            }
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "trluc.top/app_updater")
             .setMethodCallHandler { call, result ->
                 when (call.method) {

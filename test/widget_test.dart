@@ -1081,6 +1081,19 @@ void main() {
       expect(restoredAlert.type, GroupAlertType.sos);
       expect(restoredAlert.type.isUrgent, true);
       expect(restoredAlert.senderName, 'Trưởng đoàn');
+
+      final voice = GroupVoiceMessage(
+        id: 'v1',
+        senderId: 'm1',
+        senderName: 'Trưởng đoàn',
+        audioBase64: 'AAAA',
+        durationMs: 3200,
+        timestamp: now,
+      );
+      final restoredVoice = GroupVoiceMessage.fromJson(voice.toJson());
+      expect(restoredVoice.id, 'v1');
+      expect(restoredVoice.durationMs, 3200);
+      expect(restoredVoice.audioBase64, 'AAAA');
     });
   });
 }

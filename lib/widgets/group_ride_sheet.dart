@@ -632,6 +632,24 @@ class _GroupRideSheetState extends State<GroupRideSheet> {
                     const SizedBox(width: 6),
                     const Text('(Bạn)', style: TextStyle(fontSize: 11, color: Colors.grey)),
                   ],
+                  if (m.batteryPercent != null) ...[
+                    const SizedBox(width: 6),
+                    Icon(
+                      m.batteryPercent! <= 20
+                          ? Icons.battery_alert_rounded
+                          : Icons.battery_std_rounded,
+                      size: 13,
+                      color: m.batteryPercent! <= 20 ? Colors.redAccent : Colors.green,
+                    ),
+                    Text(
+                      '${m.batteryPercent}%',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        color: m.batteryPercent! <= 20 ? Colors.redAccent : Colors.grey,
+                      ),
+                    ),
+                  ],
                 ],
               ),
               subtitle: Text(
@@ -671,6 +689,58 @@ class _GroupRideSheetState extends State<GroupRideSheet> {
             ),
           );
         }),
+
+        // Walkie-Talkie (1-Tap Hands-Free Auto-Stop) & Auto-play toggle
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          dense: true,
+          secondary: Icon(
+            group.autoPlayVoice ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+            color: group.autoPlayVoice ? AppTheme.primary : Colors.grey,
+          ),
+          title: const Text('Tự phát bộ đàm qua loa / tai nghe', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+          subtitle: const Text('Chạm nút 🎙️ Nói 1 lần, tự ngắt sau ~1.6s ngừng nói', style: TextStyle(fontSize: 11)),
+          value: group.autoPlayVoice,
+          onChanged: group.setAutoPlayVoice,
+        ),
+
+        if (group.recentVoices.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          const Text(
+            'Tin nhắn thoại bộ đàm gần đây',
+            style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 6),
+          ...group.recentVoices.take(5).map((v) => Container(
+                margin: const EdgeInsets.only(bottom: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: AppTheme.primary.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  children: [
+                    IconButton(
+                      icon: const Icon(Icons.play_circle_fill_rounded, color: AppTheme.primary, size: 24),
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      onPressed: () => group.playVoiceMessage(v),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '${v.senderName} • ${(v.durationMs / 1000).toStringAsFixed(1)}s',
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    Text(
+                      DateFormat('HH:mm').format(v.timestamp),
+                      style: const TextStyle(fontSize: 11, color: Colors.grey),
+                    ),
+                  ],
+                ),
+              )),
+        ],
 
         // Recent alerts log
         if (group.recentAlerts.isNotEmpty) ...[

@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:uuid/uuid.dart';
@@ -30,6 +32,8 @@ class SeparationWarning {
 /// - Publishes & receives real-time member locations, speed, and vehicle icons.
 /// - Runs anti-separation watchdog & handles 1-tap SOS/Fuel/Rest/Wait alerts.
 class GroupRideProvider with ChangeNotifier {
+  static const MethodChannel _audioChannel = MethodChannel('trluc.top/group_audio');
+
   final GroupMqttService _mqtt = GroupMqttService();
   final GroupHttpsRelayService _httpsRelay = GroupHttpsRelayService();
   final LocationService _locationService = LocationService();
@@ -55,13 +59,20 @@ class GroupRideProvider with ChangeNotifier {
   double? _lastMyLng;
   double _lastMySpeedKmh = 0.0;
   double? _lastMyHeading;
+  int? _lastBatteryPercent;
   DateTime? _lastPublishTime;
 
   final Map<String, GroupMember> _members = {};
   final List<GroupAlert> _recentAlerts = [];
+  final List<GroupVoiceMessage> _recentVoices = [];
   GroupAlert? _activeAlertBanner;
   List<SeparationWarning> _separationWarnings = [];
   final Map<String, DateTime> _lastSeparationBuzzAt = {};
+
+  bool _isRecordingPtt = false;
+  bool _isPlayingPtt = false;
+  bool _autoPlayVoice = true;
+  String? _activeSpeakerName;
 
   final List<StreamSubscription<dynamic>> _transportSubs = [];
   StreamSubscription<Position>? _standaloneGpsSub;
@@ -101,12 +112,58 @@ class GroupRideProvider with ChangeNotifier {
 
   int get memberCount => _members.isEmpty ? (_isInGroup ? 1 : 0) : _members.length;
   List<GroupAlert> get recentAlerts => List.unmodifiable(_recentAlerts);
+  List<GroupVoiceMessage> get recentVoices => List.unmodifiable(_recentVoices);
   GroupAlert? get activeAlertBanner => _activeAlertBanner;
   List<SeparationWarning> get separationWarnings => List.unmodifiable(_separationWarnings);
+  bool get isRecordingPtt => _isRecordingPtt;
+  bool get isPlayingPtt => _isPlayingPtt;
+  bool get autoPlayVoice => _autoPlayVoice;
+  String? get activeSpeakerName => _activeSpeakerName;
 
   GroupRideProvider() {
     _loadProfile();
     _bindMqttStreams();
+    _audioChannel.setMethodCallHandler(_handleAudioChannelCall);
+  }
+
+  Future<dynamic> _handleAudioChannelCall(MethodCall call) async {
+    if (call.method == 'onPttAutoStopped') {
+      if (!_isRecordingPtt) return null;
+      _isRecordingPtt = false;
+      final args = call.arguments;
+      if (args is Map) {
+        final rawBytes = args['bytes'];
+        final durationMs = (args['durationMs'] as num?)?.toInt() ?? 0;
+        if (rawBytes is Uint8List && rawBytes.isNotEmpty) {
+          _broadcastVoiceBytes(rawBytes, durationMs);
+          return null;
+        }
+      }
+      notifyListeners();
+    }
+    return null;
+  }
+
+  void _broadcastVoiceBytes(Uint8List rawBytes, int durationMs) {
+    final voice = GroupVoiceMessage(
+      id: const Uuid().v4(),
+      senderId: _myMemberId,
+      senderName: _myDisplayName,
+      audioBase64: base64Encode(rawBytes),
+      durationMs: durationMs,
+      timestamp: DateTime.now(),
+    );
+
+    _recentVoices.insert(0, voice);
+    if (_recentVoices.length > 20) _recentVoices.removeLast();
+
+    if (_useCustomMqtt) {
+      _mqtt.publishVoiceMessage(voice);
+    } else {
+      _httpsRelay.publishVoiceMessage(voice);
+    }
+    HapticFeedback.lightImpact();
+    notifyListeners();
   }
 
   Future<void> _loadProfile() async {
@@ -148,6 +205,8 @@ class GroupRideProvider with ChangeNotifier {
       _httpsRelay.onMemberLeft.listen(_onMemberLeftEvent),
       _mqtt.onAlertReceived.listen(_onAlertEvent),
       _httpsRelay.onAlertReceived.listen(_onAlertEvent),
+      _mqtt.onVoiceReceived.listen(_onVoiceEvent),
+      _httpsRelay.onVoiceReceived.listen(_onVoiceEvent),
       _mqtt.onRoomConfigUpdated.listen(_onConfigEvent),
       _httpsRelay.onRoomConfigUpdated.listen(_onConfigEvent),
       _mqtt.onConnectionChanged.listen(_onConnEvent),
@@ -187,6 +246,24 @@ class GroupRideProvider with ChangeNotifier {
       _triggerUrgentFeedback(urgent: alert.type.isUrgent);
     }
     notifyListeners();
+  }
+
+  void _onVoiceEvent(GroupVoiceMessage voice) {
+    if (!_isInGroup) return;
+    if (_recentVoices.any((v) => v.id == voice.id)) return;
+    // Ignore stale voice clips older than 2 minutes (e.g. from room history replay)
+    if (DateTime.now().difference(voice.timestamp).inSeconds > 120) return;
+
+    _recentVoices.insert(0, voice);
+    if (_recentVoices.length > 20) {
+      _recentVoices.removeLast();
+    }
+
+    if (voice.senderId != _myMemberId && _autoPlayVoice) {
+      playVoiceMessage(voice);
+    } else {
+      notifyListeners();
+    }
   }
 
   void _onConfigEvent(GroupRoomConfig cfg) {
@@ -319,9 +396,11 @@ class GroupRideProvider with ChangeNotifier {
     _hostName = asHost ? _myDisplayName : null;
     _members.clear();
     _recentAlerts.clear();
+    _recentVoices.clear();
     _activeAlertBanner = null;
     _separationWarnings = [];
     _lastSeparationBuzzAt.clear();
+    _refreshBatteryLevel();
 
     if (initialLat != null && initialLng != null) {
       _lastMyLat = initialLat;
@@ -403,6 +482,7 @@ class GroupRideProvider with ChangeNotifier {
       longitude: _lastMyLng ?? 0.0,
       speedKmh: _lastMySpeedKmh,
       heading: _lastMyHeading,
+      batteryPercent: _lastBatteryPercent,
       lastUpdated: now,
     );
 
@@ -445,6 +525,93 @@ class GroupRideProvider with ChangeNotifier {
   void dismissAlertBanner() {
     _activeAlertBanner = null;
     notifyListeners();
+  }
+
+  void setAutoPlayVoice(bool enabled) {
+    _autoPlayVoice = enabled;
+    notifyListeners();
+  }
+
+  Future<void> _refreshBatteryLevel() async {
+    try {
+      final level = await _audioChannel.invokeMethod<int>('getBatteryLevel');
+      if (level != null && level >= 0 && level <= 100) {
+        _lastBatteryPercent = level;
+      }
+    } catch (_) {}
+  }
+
+  /// Starts Push-to-Talk voice recording (requests microphone permission if needed).
+  Future<bool> startPushToTalk() async {
+    if (!_isInGroup || _isRecordingPtt) return false;
+    try {
+      var status = await Permission.microphone.status;
+      if (!status.isGranted) {
+        status = await Permission.microphone.request();
+        if (!status.isGranted) {
+          _lastError = 'Vui lòng cấp quyền Micro để dùng bộ đàm.';
+          notifyListeners();
+          return false;
+        }
+      }
+      final started = await _audioChannel.invokeMethod<bool>('startRecording') ?? false;
+      if (started) {
+        _isRecordingPtt = true;
+        HapticFeedback.mediumImpact();
+        notifyListeners();
+      }
+      return started;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Toggles Push-to-Talk: 1 tap starts recording (auto-stops after ~1.6s silence),
+  /// tapping again stops & sends immediately.
+  Future<void> togglePushToTalk() async {
+    if (_isRecordingPtt) {
+      await stopAndSendPushToTalk();
+    } else {
+      await startPushToTalk();
+    }
+  }
+
+  /// Stops Push-to-Talk recording and broadcasts the encrypted AAC clip to the convoy.
+  Future<bool> stopAndSendPushToTalk() async {
+    if (!_isRecordingPtt) return false;
+    _isRecordingPtt = false;
+    notifyListeners();
+
+    try {
+      final res = await _audioChannel.invokeMapMethod<String, dynamic>('stopRecording');
+      if (res == null) return false;
+      final rawBytes = res['bytes'];
+      final durationMs = (res['durationMs'] as num?)?.toInt() ?? 0;
+      if (rawBytes is! Uint8List || rawBytes.isEmpty) return false;
+
+      _broadcastVoiceBytes(rawBytes, durationMs);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Plays (or replays) a Push-to-Talk voice clip natively through speaker/Bluetooth headset.
+  Future<void> playVoiceMessage(GroupVoiceMessage voice) async {
+    try {
+      final bytes = base64Decode(voice.audioBase64);
+      if (bytes.isEmpty) return;
+      _isPlayingPtt = true;
+      _activeSpeakerName = voice.senderName;
+      notifyListeners();
+
+      await _audioChannel.invokeMethod<bool>('playAudioBytes', {'bytes': bytes});
+    } catch (_) {
+    } finally {
+      _isPlayingPtt = false;
+      _activeSpeakerName = null;
+      notifyListeners();
+    }
   }
 
   /// Host updates the maximum allowed separation distance for the convoy.
@@ -579,6 +746,7 @@ class GroupRideProvider with ChangeNotifier {
     _watchdogTimer?.cancel();
     _watchdogTimer = Timer.periodic(const Duration(seconds: 10), (_) {
       if (!_isInGroup) return;
+      _refreshBatteryLevel();
       // Heartbeat publish every 25s even when stationary so teammates know our signal is alive
       if (_lastPublishTime == null ||
           DateTime.now().difference(_lastPublishTime!).inSeconds >= 25) {

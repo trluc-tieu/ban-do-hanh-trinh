@@ -32,12 +32,14 @@ class GroupHttpsRelayService {
   final _memberController = StreamController<GroupMember>.broadcast();
   final _memberLeftController = StreamController<String>.broadcast();
   final _alertController = StreamController<GroupAlert>.broadcast();
+  final _voiceController = StreamController<GroupVoiceMessage>.broadcast();
   final _configController = StreamController<GroupRoomConfig>.broadcast();
   final _connectionController = StreamController<bool>.broadcast();
 
   Stream<GroupMember> get onMemberUpdated => _memberController.stream;
   Stream<String> get onMemberLeft => _memberLeftController.stream;
   Stream<GroupAlert> get onAlertReceived => _alertController.stream;
+  Stream<GroupVoiceMessage> get onVoiceReceived => _voiceController.stream;
   Stream<GroupRoomConfig> get onRoomConfigUpdated => _configController.stream;
   Stream<bool> get onConnectionChanged => _connectionController.stream;
 
@@ -117,14 +119,30 @@ class GroupHttpsRelayService {
     }
   }
 
-  void _handleWsFrame(dynamic raw) {
+  Future<void> _handleWsFrame(dynamic raw) async {
     if (raw is! String) return;
     try {
       final envelope = jsonDecode(raw);
       if (envelope is! Map<String, dynamic>) return;
       if (envelope['event'] != 'message') return;
 
-      final wireCipher = envelope['message']?.toString();
+      String? wireCipher = envelope['message']?.toString();
+      // Payloads > 4 KB (e.g. encrypted PTT voice clips) are auto-attached by ntfy.sh
+      final attachment = envelope['attachment'];
+      if (attachment is Map<String, dynamic>) {
+        final url = attachment['url']?.toString();
+        if (url != null && url.isNotEmpty && _httpClient != null) {
+          try {
+            final resp = await _httpClient!.get(Uri.parse(url)).timeout(const Duration(seconds: 8));
+            if (resp.statusCode == 200) {
+              wireCipher = utf8.decode(resp.bodyBytes);
+            }
+          } catch (_) {
+            return;
+          }
+        }
+      }
+
       if (wireCipher == null || wireCipher.isEmpty) return;
 
       final decoded = GroupCryptoService.decryptJson(wireCipher, _roomCode);
@@ -151,6 +169,12 @@ class GroupHttpsRelayService {
           final alert = GroupAlert.fromJson(data);
           if (alert.id.isNotEmpty && !_alertController.isClosed) {
             _alertController.add(alert);
+          }
+          break;
+        case 'ptt':
+          final voice = GroupVoiceMessage.fromJson(data);
+          if (voice.id.isNotEmpty && voice.audioBase64.isNotEmpty && !_voiceController.isClosed) {
+            _voiceController.add(voice);
           }
           break;
         case 'cfg':
@@ -199,6 +223,10 @@ class GroupHttpsRelayService {
     _publishEnvelope('alert', alert.toJson());
   }
 
+  void publishVoiceMessage(GroupVoiceMessage voice) {
+    _publishEnvelope('ptt', voice.toJson());
+  }
+
   Future<void> disconnect() async {
     _shouldStayConnected = false;
     _reconnectTimer?.cancel();
@@ -222,6 +250,7 @@ class GroupHttpsRelayService {
     _memberController.close();
     _memberLeftController.close();
     _alertController.close();
+    _voiceController.close();
     _configController.close();
     _connectionController.close();
   }

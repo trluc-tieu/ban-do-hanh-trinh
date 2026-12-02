@@ -798,7 +798,67 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
-        children: GroupAlertType.values.map((type) {
+        children: [
+          // 1-Tap Hands-Free Walkie-Talkie (auto-stops after ~1.6s silence)
+          Padding(
+            padding: const EdgeInsets.only(right: 4),
+            child: InkWell(
+              onTap: () async {
+                await group.togglePushToTalk();
+                if (!context.mounted) return;
+                if (group.lastError != null && !group.isRecordingPtt) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(group.lastError!), backgroundColor: Colors.redAccent),
+                  );
+                }
+              },
+              borderRadius: BorderRadius.circular(18),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: group.isRecordingPtt
+                      ? Colors.redAccent
+                      : (group.isPlayingPtt
+                          ? const Color(0xFF10B981)
+                          : AppTheme.primary.withValues(alpha: 0.28)),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: group.isRecordingPtt
+                        ? Colors.white
+                        : (group.isPlayingPtt ? Colors.white : AppTheme.discoveryNeon),
+                    width: 1.2,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      group.isRecordingPtt
+                          ? Icons.graphic_eq_rounded
+                          : (group.isPlayingPtt ? Icons.volume_up_rounded : Icons.mic_rounded),
+                      color: Colors.white,
+                      size: 15,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      group.isRecordingPtt
+                          ? 'Đang nói...'
+                          : (group.isPlayingPtt
+                              ? (group.activeSpeakerName ?? 'Đang phát')
+                              : 'Nói'),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          ...GroupAlertType.values.map((type) {
           return Padding(
             padding: const EdgeInsets.symmetric(horizontal: 3),
             child: InkWell(
@@ -838,7 +898,8 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
               ),
             ),
           );
-        }).toList(),
+        }),
+        ],
       ),
     );
   }

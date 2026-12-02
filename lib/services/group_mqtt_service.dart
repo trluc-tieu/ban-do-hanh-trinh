@@ -21,12 +21,14 @@ class GroupMqttService {
   final _memberController = StreamController<GroupMember>.broadcast();
   final _memberLeftController = StreamController<String>.broadcast();
   final _alertController = StreamController<GroupAlert>.broadcast();
+  final _voiceController = StreamController<GroupVoiceMessage>.broadcast();
   final _configController = StreamController<GroupRoomConfig>.broadcast();
   final _connectionController = StreamController<bool>.broadcast();
 
   Stream<GroupMember> get onMemberUpdated => _memberController.stream;
   Stream<String> get onMemberLeft => _memberLeftController.stream;
   Stream<GroupAlert> get onAlertReceived => _alertController.stream;
+  Stream<GroupVoiceMessage> get onVoiceReceived => _voiceController.stream;
   Stream<GroupRoomConfig> get onRoomConfigUpdated => _configController.stream;
   Stream<bool> get onConnectionChanged => _connectionController.stream;
 
@@ -256,6 +258,11 @@ class GroupMqttService {
         if (alert.id.isNotEmpty && !_alertController.isClosed) {
           _alertController.add(alert);
         }
+      } else if (subPath == 'ptt') {
+        final voice = GroupVoiceMessage.fromJson(decoded);
+        if (voice.id.isNotEmpty && voice.audioBase64.isNotEmpty && !_voiceController.isClosed) {
+          _voiceController.add(voice);
+        }
       }
     }
   }
@@ -333,6 +340,21 @@ class GroupMqttService {
     } catch (_) {}
   }
 
+  /// Broadcasts an encrypted Push-to-Talk voice message.
+  void publishVoiceMessage(GroupVoiceMessage voice) {
+    if (!isConnected || _namespace.isEmpty) return;
+    try {
+      final cipher = GroupCryptoService.encryptJson(voice.toJson(), _roomCode);
+      final builder = MqttClientPayloadBuilder()..addString(cipher);
+      _client!.publishMessage(
+        '$_namespace/ptt',
+        MqttQos.atMostOnce,
+        builder.payload!,
+        retain: false,
+      );
+    } catch (_) {}
+  }
+
   Future<void> disconnect() async {
     await _updatesSub?.cancel();
     _updatesSub = null;
@@ -350,6 +372,7 @@ class GroupMqttService {
     _memberController.close();
     _memberLeftController.close();
     _alertController.close();
+    _voiceController.close();
     _configController.close();
     _connectionController.close();
   }

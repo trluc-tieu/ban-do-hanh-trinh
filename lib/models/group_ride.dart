@@ -205,6 +205,47 @@ class GroupAlert {
   }
 }
 
+/// Broadcasted Push-to-Talk (Walkie-Talkie) voice clip from a convoy member.
+class GroupVoiceMessage {
+  final String id;
+  final String senderId;
+  final String senderName;
+  final String audioBase64;
+  final int durationMs;
+  final DateTime timestamp;
+
+  const GroupVoiceMessage({
+    required this.id,
+    required this.senderId,
+    required this.senderName,
+    required this.audioBase64,
+    required this.durationMs,
+    required this.timestamp,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'sid': senderId,
+        'sn': senderName,
+        'aud': audioBase64,
+        'dur': durationMs,
+        'ts': timestamp.millisecondsSinceEpoch,
+      };
+
+  factory GroupVoiceMessage.fromJson(Map<String, dynamic> json) {
+    return GroupVoiceMessage(
+      id: (json['id'] ?? '').toString(),
+      senderId: (json['sid'] ?? '').toString(),
+      senderName: (json['sn'] ?? 'Thành viên').toString(),
+      audioBase64: (json['aud'] ?? '').toString(),
+      durationMs: (json['dur'] as num?)?.toInt() ?? 0,
+      timestamp: json['ts'] is int
+          ? DateTime.fromMillisecondsSinceEpoch(json['ts'] as int)
+          : DateTime.now(),
+    );
+  }
+}
+
 /// Room-level configuration controlled by the Host (e.g. separation distance threshold).
 class GroupRoomConfig {
   final String roomCode;
