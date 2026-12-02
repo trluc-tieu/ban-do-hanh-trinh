@@ -65,23 +65,17 @@ class GroupMqttService {
     );
     if (ok) return true;
 
-    // If using default public broker, try alternative ports/transports (WSS & fallback broker)
+    // If using default public broker, try alternative ports/transports (WSS & IPv4 fallback broker)
     if (!brokerConfig.isCustomBroker &&
         primaryHost == MqttBrokerConfig.defaultPublicHost) {
-      final fallbacks = <({String host, String displayHost, int port, bool tls, bool ws})>[
+      final fallbacks = <({String host, String displayHost, int port, bool tls, bool ws, bool ipv4})>[
         (
           host: 'wss://broker.emqx.io/mqtt',
           displayHost: 'broker.emqx.io (WSS)',
           port: 8084,
           tls: true,
           ws: true,
-        ),
-        (
-          host: MqttBrokerConfig.fallbackPublicHost,
-          displayHost: MqttBrokerConfig.fallbackPublicHost,
-          port: MqttBrokerConfig.defaultTlsPort,
-          tls: true,
-          ws: false,
+          ipv4: false,
         ),
         (
           host: MqttBrokerConfig.defaultPublicHost,
@@ -89,6 +83,23 @@ class GroupMqttService {
           port: 1883,
           tls: false,
           ws: false,
+          ipv4: true,
+        ),
+        (
+          host: MqttBrokerConfig.fallbackPublicHost,
+          displayHost: MqttBrokerConfig.fallbackPublicHost,
+          port: MqttBrokerConfig.defaultTlsPort,
+          tls: true,
+          ws: false,
+          ipv4: false,
+        ),
+        (
+          host: MqttBrokerConfig.fallbackPublicHost,
+          displayHost: '${MqttBrokerConfig.fallbackPublicHost}:1883',
+          port: 1883,
+          tls: false,
+          ws: false,
+          ipv4: true,
         ),
       ];
 
@@ -99,6 +110,7 @@ class GroupMqttService {
           port: fb.port,
           useTls: fb.tls,
           useWebSocket: fb.ws,
+          preferIpv4: fb.ipv4,
           username: '',
           password: '',
           memberId: memberId,
@@ -115,17 +127,29 @@ class GroupMqttService {
     required int port,
     required bool useTls,
     required bool useWebSocket,
+    bool preferIpv4 = false,
     required String username,
     required String password,
     required String memberId,
   }) async {
     try {
+      String connectTarget = host;
+      if (preferIpv4 && !useWebSocket) {
+        try {
+          final addrs = await InternetAddress.lookup(host, type: InternetAddressType.IPv4)
+              .timeout(const Duration(seconds: 3));
+          if (addrs.isNotEmpty) {
+            connectTarget = addrs.first.address;
+          }
+        } catch (_) {}
+      }
+
       final clientId =
           'bdht_${memberId.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '').padRight(8, 'x').substring(0, 8)}_${DateTime.now().millisecondsSinceEpoch % 100000}';
-      final client = MqttServerClient.withPort(host, clientId, port);
+      final client = MqttServerClient.withPort(connectTarget, clientId, port);
       client.logging(on: false);
       client.keepAlivePeriod = 25;
-      client.connectTimeoutPeriod = 5000;
+      client.connectTimeoutPeriod = 7000;
       client.autoReconnect = true;
       client.resubscribeOnAutoReconnect = true;
       client.setProtocolV311();
@@ -163,7 +187,7 @@ class GroupMqttService {
       }
       client.connectionMessage = connMessage;
 
-      await client.connect().timeout(const Duration(seconds: 6));
+      await client.connect().timeout(const Duration(seconds: 8));
 
       if (client.connectionStatus?.state != MqttConnectionState.connected) {
         _lastError = 'state=${client.connectionStatus?.state}, rc=${client.connectionStatus?.returnCode}';

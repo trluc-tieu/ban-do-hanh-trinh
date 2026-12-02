@@ -241,6 +241,12 @@ class AppUpdateService {
         return parseGithubReleaseJson(jsonMap, current);
       }
 
+      if (resp.statusCode == 403 || resp.statusCode == 429) {
+        // Public repo fallback: github.com/releases/latest is not subject to the 60/hr API rate limit
+        final webFallback = await _checkViaGithubWebFallback(current);
+        if (webFallback != null) return webFallback;
+      }
+
       if (resp.statusCode == 404 || resp.statusCode == 401) {
         return AppUpdateCheckResult(
           success: false,
@@ -273,6 +279,69 @@ class AppUpdateService {
         currentVersion: current,
         errorMessage: 'Lỗi kết nối mạng khi kiểm tra cập nhật: $e',
       );
+    }
+  }
+
+  /// Fallback for public repositories when api.github.com returns HTTP 403 (IP rate limit).
+  /// Reads the redirect target of `github.com/<owner>/<repo>/releases/latest` and scrapes
+  /// the APK asset filename from `releases/expanded_assets/<tag>`.
+  Future<AppUpdateCheckResult?> _checkViaGithubWebFallback(AppVersionInfo current) async {
+    final client = http.Client();
+    try {
+      final latestUri = Uri.parse('https://github.com/$repoOwner/$repoName/releases/latest');
+      final req = http.Request('GET', latestUri)
+        ..followRedirects = false
+        ..headers['User-Agent'] = 'BanDoHanhTrinh/${current.major}.${current.minor}.${current.patch}';
+      final streamed = await client.send(req).timeout(const Duration(seconds: 12));
+      final location = streamed.headers['location'];
+      await streamed.stream.drain();
+
+      if (location == null || !location.contains('/releases/tag/')) return null;
+      final tagName = location.split('/releases/tag/').last.split('?').first.trim();
+      final latest = AppVersionInfo.tryParse(tagName);
+      if (latest == null) return null;
+
+      String apkName = 'ban-do-hanh-trinh-$tagName.apk';
+      String downloadUrl =
+          'https://github.com/$repoOwner/$repoName/releases/download/$tagName/$apkName';
+
+      try {
+        final assetsUri = Uri.parse(
+          'https://github.com/$repoOwner/$repoName/releases/expanded_assets/$tagName',
+        );
+        final assetsResp = await client
+            .get(assetsUri, headers: {
+              'User-Agent': 'BanDoHanhTrinh/${current.major}.${current.minor}.${current.patch}',
+            })
+            .timeout(const Duration(seconds: 10));
+        if (assetsResp.statusCode == 200) {
+          final html = utf8.decode(assetsResp.bodyBytes);
+          final match = RegExp(
+            r'href="([^"]*/releases/download/[^"]+\.apk)"',
+            caseSensitive: false,
+          ).firstMatch(html);
+          if (match != null) {
+            final relHref = match.group(1)!;
+            downloadUrl = relHref.startsWith('http') ? relHref : 'https://github.com$relHref';
+            apkName = Uri.parse(downloadUrl).pathSegments.last;
+          }
+        }
+      } catch (_) {}
+
+      return AppUpdateCheckResult(
+        success: true,
+        hasUpdate: latest > current,
+        currentVersion: current,
+        latestVersion: latest,
+        releaseName: 'Bản Đồ Hành Trình $tagName',
+        browserDownloadUrl: downloadUrl,
+        assetName: apkName,
+        releaseHtmlUrl: 'https://github.com/$repoOwner/$repoName/releases/tag/$tagName',
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      client.close();
     }
   }
 
