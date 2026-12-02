@@ -22,6 +22,7 @@ class GroupMqttService {
   final _memberLeftController = StreamController<String>.broadcast();
   final _alertController = StreamController<GroupAlert>.broadcast();
   final _voiceController = StreamController<GroupVoiceMessage>.broadcast();
+  final _routeController = StreamController<GroupPlannedRoute>.broadcast();
   final _configController = StreamController<GroupRoomConfig>.broadcast();
   final _connectionController = StreamController<bool>.broadcast();
 
@@ -29,6 +30,7 @@ class GroupMqttService {
   Stream<String> get onMemberLeft => _memberLeftController.stream;
   Stream<GroupAlert> get onAlertReceived => _alertController.stream;
   Stream<GroupVoiceMessage> get onVoiceReceived => _voiceController.stream;
+  Stream<GroupPlannedRoute> get onRouteUpdated => _routeController.stream;
   Stream<GroupRoomConfig> get onRoomConfigUpdated => _configController.stream;
   Stream<bool> get onConnectionChanged => _connectionController.stream;
 
@@ -263,6 +265,11 @@ class GroupMqttService {
         if (voice.id.isNotEmpty && voice.audioBase64.isNotEmpty && !_voiceController.isClosed) {
           _voiceController.add(voice);
         }
+      } else if (subPath == 'route') {
+        final route = GroupPlannedRoute.fromJson(decoded);
+        if (!_routeController.isClosed) {
+          _routeController.add(route);
+        }
       }
     }
   }
@@ -355,6 +362,21 @@ class GroupMqttService {
     } catch (_) {}
   }
 
+  /// Publishes encrypted shared convoy route (retained so late joiners receive it).
+  void publishPlannedRoute(GroupPlannedRoute route) {
+    if (!isConnected || _namespace.isEmpty) return;
+    try {
+      final cipher = GroupCryptoService.encryptJson(route.toJson(), _roomCode);
+      final builder = MqttClientPayloadBuilder()..addString(cipher);
+      _client!.publishMessage(
+        '$_namespace/route',
+        MqttQos.atLeastOnce,
+        builder.payload!,
+        retain: true,
+      );
+    } catch (_) {}
+  }
+
   Future<void> disconnect() async {
     await _updatesSub?.cancel();
     _updatesSub = null;
@@ -373,6 +395,7 @@ class GroupMqttService {
     _memberLeftController.close();
     _alertController.close();
     _voiceController.close();
+    _routeController.close();
     _configController.close();
     _connectionController.close();
   }

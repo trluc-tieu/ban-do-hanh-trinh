@@ -28,8 +28,8 @@
 | **Quyền Android & Icon ứng dụng** | `android/app/src/main/AndroidManifest.xml`<br>`android/app/src/main/res/mipmap-*/ic_launcher.png` | Permissions, `GeolocatorLocationService`, `@mipmap/ic_launcher` |
 | **Kiểm tra cập nhật & tự cài APK mới (GitHub Releases, hỗ trợ repo private)** | `lib/services/app_update_service.dart`<br>`lib/widgets/app_update_dialog.dart`<br>`lib/screens/settings_screen.dart`<br>`android/app/src/main/kotlin/trluc/top/ban_do_hanh_trinh/MainActivity.kt`<br>`android/app/src/main/res/xml/apk_installer_paths.xml` | `AppUpdateService.checkForUpdate()`, `downloadReleaseApk()`, `installApk()`, `AppUpdateDialog.checkAndPrompt()`, MethodChannel `trluc.top/app_updater` |
 | **Tạo Video Story (MP4, 9:16) & Ảnh Chốt Sổ (1080x1920)** | `lib/services/story_video_service.dart`<br>`lib/services/recap_card_service.dart`<br>`lib/widgets/story_export_sheet.dart`<br>`android/app/src/main/kotlin/trluc/top/ban_do_hanh_trinh/StoryVideoEncoder.kt` | `StoryVideoService.exportStoryVideoAndRecap()`, `RecapCardService.generateRecapCardPng()`, `StoryExportSheet`, `StoryVideoEncoder.encodeFramesToMp4()`, MethodChannel `trluc.top/story_creator` |
-| **Đi Theo Đoàn (Host/Mã phòng 6 ký tự, vị trí E2EE AES-256, % pin, báo lạc đoàn, SOS, gọi điện & Bộ đàm 1-chạm tự ngắt)** | `lib/models/group_ride.dart`<br>`lib/services/group_crypto_service.dart`<br>`lib/services/group_https_relay_service.dart`<br>`lib/services/group_mqtt_service.dart`<br>`lib/providers/group_ride_provider.dart`<br>`lib/widgets/group_ride_sheet.dart`<br>`lib/screens/discovery_map_screen.dart`<br>`android/app/src/main/kotlin/trluc/top/ban_do_hanh_trinh/GroupAudioHelper.kt` | `GroupCryptoService` (AES-256 + HMAC-SHA256), `GroupHttpsRelayService` (HTTPS/WSS 443), `GroupAudioHelper` (VAD tự ngắt khi ngừng nói + % pin), `GroupRideProvider`, `GroupRideSheet` |
-| **Kiểm thử tự động (Unit Tests)** | `test/widget_test.dart`<br>`test/app_update_test.dart` | 29 bài kiểm thử models, services, đa tỉnh thành, ảnh chốt sổ, Đi Đoàn E2EE, cập nhật APK |
+| **Đi Theo Đoàn (Host/Mã phòng 6 ký tự, Lên lộ trình đoàn OSRM, vị trí E2EE AES-256, % pin, báo lạc đoàn, SOS, gọi điện & Bộ đàm 1-chạm tự ngắt)** | `lib/models/group_ride.dart`<br>`lib/services/group_crypto_service.dart`<br>`lib/services/group_https_relay_service.dart`<br>`lib/services/group_mqtt_service.dart`<br>`lib/services/group_route_service.dart`<br>`lib/providers/group_ride_provider.dart`<br>`lib/widgets/group_ride_sheet.dart`<br>`lib/widgets/group_route_planner_sheet.dart`<br>`lib/screens/discovery_map_screen.dart`<br>`android/app/src/main/kotlin/trluc/top/ban_do_hanh_trinh/GroupAudioHelper.kt` | `GroupCryptoService` (AES-256 + HMAC-SHA256), `GroupHttpsRelayService` (HTTPS/WSS 443), `GroupRouteService` (OSRM), `GroupAudioHelper` (VAD tự ngắt khi ngừng nói + % pin), `GroupRideProvider`, `GroupRideSheet`, `GroupRoutePlannerSheet` |
+| **Kiểm thử tự động (Unit Tests)** | `test/widget_test.dart`<br>`test/app_update_test.dart` | 30 bài kiểm thử models, services, đa tỉnh thành, ảnh chốt sổ, Đi Đoàn E2EE & lộ trình, cập nhật APK |
 
 ---
 
@@ -67,7 +67,8 @@
 - `lib/screens/trip_detail_screen.dart` — Xem chi tiết 1 chuyến đi: bản đồ phân màu đoạn **Mới** vs **Đã đi**, hiển thị chuỗi phương tiện của chuyến và tự đổi icon phương tiện theo đúng thời điểm khi kéo thanh tua lại.
 - `lib/screens/settings_screen.dart` — Cài đặt đầy đủ: nguồn bản đồ, API key Google / OpenMap-NDAMaps, biểu tượng xe & la bàn, vị trí Nhà, danh sách địa điểm ghim khác, tải bản đồ offline, chạy ngầm tự động ghi, tự ngắt khi dừng, sao lưu/khôi phục Google Drive.
 
-### 2.5. Dịch vụ nền & Thuật toán (`lib/services/` — 19 files)
+### 2.5. Dịch vụ nền & Thuật toán (`lib/services/` — 20 files)
+- `lib/services/group_route_service.dart` — `GroupRouteService`: tính tuyến đường thực tế nhiều điểm dừng qua OSRM (HTTPS 443, dự phòng đường thẳng khi offline) và tối ưu số điểm polyline để chia sẻ nhanh cho cả đoàn.
 - `lib/services/group_crypto_service.dart` — Mã hóa đầu-cuối (E2EE) cho Đi Theo Đoàn: sinh mã phòng 6 ký tự, băm SHA-256 ẩn danh tên topic, mã hóa AES-256-CBC + xác thực toàn vẹn HMAC-SHA256.
 - `lib/services/group_https_relay_service.dart` — Kênh truyền thời gian thực mặc định qua cổng HTTPS/WSS 443 (`ntfy.sh`), vượt mọi tường lửa Wi-Fi/Hotspot/4G khi các cổng MQTT bị chặn; toàn bộ dữ liệu mã hóa AES-256 E2EE.
 - `lib/services/group_mqtt_service.dart` — Kênh truyền MQTT qua TLS 8883 / WSS 8084 / TCP 1883 dành cho người dùng cấu hình cụm HiveMQ Cloud riêng trong Cài đặt.
@@ -88,7 +89,8 @@
 - `lib/services/photo_discovery_service.dart` — Đọc thẻ EXIF GPS từ file ảnh chuyển sang độ thập phân và gom nhóm ảnh thành thư mục (`PhotoFolderCluster`, `groupPhotosIntoFolders`) theo tên địa điểm hoặc bán kính lân cận `250m`.
 - `lib/services/external_map_service.dart` — Mở toạ độ ra ứng dụng Google Maps, thư viện ảnh máy hoặc tìm ảnh theo ngày/vị trí trên Google Photos.
 
-### 2.6. Thành phần giao diện tái sử dụng (`lib/widgets/` — 18 files)
+### 2.6. Thành phần giao diện tái sử dụng (`lib/widgets/` — 19 files)
+- `lib/widgets/group_route_planner_sheet.dart` — `GroupRoutePlannerSheet`: giao diện cho Trưởng đoàn tìm kiếm & sắp xếp các điểm dừng, tính đường và chia sẻ lộ trình chung lên bản đồ toàn đoàn (hoặc cho thành viên xem điểm dừng & mở Google Maps).
 - `lib/widgets/info_help_button.dart` — `InfoHelpButton`: nút dấu `(?)` chuẩn hóa hiển thị hộp thoại giải thích chi tiết từng tính năng (progressive disclosure), giúp màn hình chính tinh gọn.
 - `lib/widgets/group_ride_sheet.dart` — Bottom sheet tạo/tham gia phòng đoàn bằng mã 6 ký tự, sao chép/chia sẻ mã, chỉnh ngưỡng báo lạc đoàn (Host), xem danh sách thành viên, bay tới vị trí, gọi SĐT và gửi cảnh báo nhanh.
 - `lib/widgets/story_export_sheet.dart` — Bottom sheet modal chọn ảnh check-in, chọn âm thanh nền (Chill Acoustic, Upbeat Travel, Tắt âm), thanh tiến trình xuất video & nút chia sẻ ngay (Video MP4 + Ảnh) sang TikTok, Reels, Story Facebook & Zalo.

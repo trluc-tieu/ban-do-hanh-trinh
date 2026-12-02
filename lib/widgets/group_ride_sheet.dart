@@ -10,6 +10,7 @@ import '../providers/group_ride_provider.dart';
 import '../providers/map_settings_provider.dart';
 import '../providers/tracking_provider.dart';
 import '../theme/app_theme.dart';
+import 'group_route_planner_sheet.dart';
 import 'info_help_button.dart';
 
 /// Bottom sheet for creating/joining a Group Ride convoy, viewing live members,
@@ -550,6 +551,65 @@ class _GroupRideSheetState extends State<GroupRideSheet> {
               ),
             );
           }).toList(),
+        ),
+
+        // Shared Convoy Planned Route Card
+        const SizedBox(height: 14),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: Colors.amber.withValues(alpha: 0.10),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.amber.withValues(alpha: 0.4)),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.alt_route_rounded, color: Colors.amber.shade700, size: 22),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      group.plannedRoute != null
+                          ? group.plannedRoute!.title
+                          : 'Lộ trình đoàn',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5),
+                    ),
+                    Text(
+                      group.plannedRoute != null
+                          ? '${group.plannedRoute!.distanceKm.toStringAsFixed(1)} km • ${group.plannedRoute!.formattedDuration} (${group.plannedRoute!.stops.length} điểm)'
+                          : (group.isHost ? 'Chưa lên lộ trình chung' : 'Trưởng đoàn chưa chia sẻ'),
+                      style: const TextStyle(fontSize: 11.5, color: Colors.grey),
+                    ),
+                  ],
+                ),
+              ),
+              if (group.isHost || group.plannedRoute != null)
+                FilledButton(
+                  onPressed: () {
+                    Navigator.pop(context);
+                    GroupRoutePlannerSheet.show(
+                      context,
+                      onFocusLocation: widget.onFocusLocation,
+                    );
+                  },
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Colors.amber.shade700,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    minimumSize: Size.zero,
+                  ),
+                  child: Text(
+                    group.isHost
+                        ? (group.plannedRoute != null ? 'Sửa' : 'Lên tuyến')
+                        : 'Xem',
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                  ),
+                ),
+            ],
+          ),
         ),
 
         // Host Separation Threshold Control

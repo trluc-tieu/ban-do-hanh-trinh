@@ -43,6 +43,7 @@ class GoongMapWidget extends StatefulWidget {
   final VehicleType? highlightedVehicleType; // vehicle active at highlighted replay point
   final List<GroupMember>? groupMembers; // live convoy teammates
   final void Function(GroupMember)? onGroupMemberTap;
+  final GroupPlannedRoute? plannedRoute; // shared convoy planned route
   final bool showControls;
   final double controlsBottomOffset;
   final Function(MapController)? onMapReady;
@@ -69,6 +70,7 @@ class GoongMapWidget extends StatefulWidget {
     this.highlightedVehicleType,
     this.groupMembers,
     this.onGroupMemberTap,
+    this.plannedRoute,
     this.showControls = true,
     this.controlsBottomOffset = 20.0,
     this.onMapReady,
@@ -574,6 +576,29 @@ class _GoongMapWidgetState extends State<GoongMapWidget>
     // Polylines list
     final List<Polyline> polylines = [];
 
+    // 0. Shared Group Ride planned route guide line (rendered underneath active trail)
+    if (widget.plannedRoute != null &&
+        !widget.plannedRoute!.cleared &&
+        widget.plannedRoute!.polylinePoints.length >= 2) {
+      final guidePts = widget.plannedRoute!.polylinePoints
+          .map((p) => LatLng(p[0], p[1]))
+          .toList();
+      polylines.add(
+        Polyline(
+          points: guidePts,
+          strokeWidth: 7.0,
+          color: const Color(0xFFF59E0B).withValues(alpha: 0.35),
+        ),
+      );
+      polylines.add(
+        Polyline(
+          points: guidePts,
+          strokeWidth: 3.5,
+          color: const Color(0xFFF59E0B),
+        ),
+      );
+    }
+
     // 1. Add all historical explored routes if in exploration mode
     if (widget.showExplorationMode && widget.explorationRoutes != null) {
       widget.explorationRoutes!.forEach((tripId, points) {
@@ -835,6 +860,51 @@ class _GoongMapWidgetState extends State<GoongMapWidget>
           ),
         ),
       );
+    }
+
+    // Shared Group Ride planned route stops (A, 1, 2, ..., B)
+    if (widget.plannedRoute != null &&
+        !widget.plannedRoute!.cleared &&
+        widget.plannedRoute!.stops.isNotEmpty) {
+      final stops = widget.plannedRoute!.stops;
+      for (int i = 0; i < stops.length; i++) {
+        final s = stops[i];
+        final isStart = i == 0;
+        final isEnd = i == stops.length - 1;
+        final badge = isStart ? 'A' : (isEnd ? 'B' : '$i');
+        final pinColor = isStart
+            ? Colors.green
+            : (isEnd ? Colors.redAccent : const Color(0xFFF59E0B));
+
+        markers.add(
+          Marker(
+            point: LatLng(s.latitude, s.longitude),
+            width: 30,
+            height: 30,
+            rotate: true,
+            child: Tooltip(
+              message: s.name,
+              child: Container(
+                decoration: BoxDecoration(
+                  color: pinColor,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: Colors.white, width: 2),
+                  boxShadow: const [BoxShadow(color: Colors.black38, blurRadius: 4)],
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  badge,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
     }
 
     // Live Group Ride teammates markers

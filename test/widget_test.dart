@@ -17,6 +17,7 @@ import 'package:ban_do_hanh_trinh/services/compass_service.dart';
 import 'package:ban_do_hanh_trinh/services/exploration_calculator.dart';
 import 'package:ban_do_hanh_trinh/services/goong_service.dart';
 import 'package:ban_do_hanh_trinh/services/group_crypto_service.dart';
+import 'package:ban_do_hanh_trinh/services/group_route_service.dart';
 import 'package:ban_do_hanh_trinh/services/location_service.dart';
 import 'package:ban_do_hanh_trinh/services/nearby_places_service.dart';
 import 'package:ban_do_hanh_trinh/services/offline_map_service.dart';
@@ -1094,6 +1095,38 @@ void main() {
       expect(restoredVoice.id, 'v1');
       expect(restoredVoice.durationMs, 3200);
       expect(restoredVoice.audioBase64, 'AAAA');
+    });
+
+    test('GroupPlannedRoute serializes E2EE payload and downsamples long polylines', () {
+      final rawPts = List.generate(300, (i) => [10.7 + i * 0.001, 106.6 + i * 0.001]);
+      final sampled = GroupRouteService.downsamplePoints(rawPts, maxPoints: 120);
+      expect(sampled.length, 120);
+      expect(sampled.first, rawPts.first);
+      expect(sampled.last, rawPts.last);
+
+      final route = GroupPlannedRoute(
+        id: 'r1',
+        title: 'Sài Gòn → Đà Lạt',
+        stops: const [
+          GroupPlannedStop(name: 'Sài Gòn', latitude: 10.776, longitude: 106.700),
+          GroupPlannedStop(name: 'Đà Lạt', latitude: 11.940, longitude: 108.458),
+        ],
+        polylinePoints: sampled,
+        distanceMeters: 305000,
+        durationSeconds: 21600,
+        createdBy: 'Trưởng đoàn',
+        updatedAt: DateTime(2026, 12, 3, 7, 0),
+      );
+
+      final cipher = GroupCryptoService.encryptJson(route.toJson(), 'K7M4P9');
+      final decoded = GroupCryptoService.decryptJson(cipher, 'K7M4P9');
+      expect(decoded, isNotNull);
+      final restored = GroupPlannedRoute.fromJson(decoded!);
+      expect(restored.title, 'Sài Gòn → Đà Lạt');
+      expect(restored.stops.length, 2);
+      expect(restored.polylinePoints.length, 120);
+      expect(restored.distanceKm, closeTo(305.0, 0.1));
+      expect(restored.formattedDuration, '6 giờ');
     });
   });
 }

@@ -33,6 +33,7 @@ class GroupHttpsRelayService {
   final _memberLeftController = StreamController<String>.broadcast();
   final _alertController = StreamController<GroupAlert>.broadcast();
   final _voiceController = StreamController<GroupVoiceMessage>.broadcast();
+  final _routeController = StreamController<GroupPlannedRoute>.broadcast();
   final _configController = StreamController<GroupRoomConfig>.broadcast();
   final _connectionController = StreamController<bool>.broadcast();
 
@@ -40,6 +41,7 @@ class GroupHttpsRelayService {
   Stream<String> get onMemberLeft => _memberLeftController.stream;
   Stream<GroupAlert> get onAlertReceived => _alertController.stream;
   Stream<GroupVoiceMessage> get onVoiceReceived => _voiceController.stream;
+  Stream<GroupPlannedRoute> get onRouteUpdated => _routeController.stream;
   Stream<GroupRoomConfig> get onRoomConfigUpdated => _configController.stream;
   Stream<bool> get onConnectionChanged => _connectionController.stream;
 
@@ -177,6 +179,12 @@ class GroupHttpsRelayService {
             _voiceController.add(voice);
           }
           break;
+        case 'route':
+          final route = GroupPlannedRoute.fromJson(data);
+          if (!_routeController.isClosed) {
+            _routeController.add(route);
+          }
+          break;
         case 'cfg':
           final cfg = GroupRoomConfig.fromJson(data);
           if (!_configController.isClosed) {
@@ -227,6 +235,10 @@ class GroupHttpsRelayService {
     _publishEnvelope('ptt', voice.toJson());
   }
 
+  void publishPlannedRoute(GroupPlannedRoute route) {
+    _publishEnvelope('route', route.toJson());
+  }
+
   Future<void> disconnect() async {
     _shouldStayConnected = false;
     _reconnectTimer?.cancel();
@@ -251,6 +263,7 @@ class GroupHttpsRelayService {
     _memberLeftController.close();
     _alertController.close();
     _voiceController.close();
+    _routeController.close();
     _configController.close();
     _connectionController.close();
   }

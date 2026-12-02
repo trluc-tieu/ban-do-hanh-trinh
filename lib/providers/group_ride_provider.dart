@@ -65,6 +65,7 @@ class GroupRideProvider with ChangeNotifier {
   final Map<String, GroupMember> _members = {};
   final List<GroupAlert> _recentAlerts = [];
   final List<GroupVoiceMessage> _recentVoices = [];
+  GroupPlannedRoute? _plannedRoute;
   GroupAlert? _activeAlertBanner;
   List<SeparationWarning> _separationWarnings = [];
   final Map<String, DateTime> _lastSeparationBuzzAt = {};
@@ -113,6 +114,7 @@ class GroupRideProvider with ChangeNotifier {
   int get memberCount => _members.isEmpty ? (_isInGroup ? 1 : 0) : _members.length;
   List<GroupAlert> get recentAlerts => List.unmodifiable(_recentAlerts);
   List<GroupVoiceMessage> get recentVoices => List.unmodifiable(_recentVoices);
+  GroupPlannedRoute? get plannedRoute => _plannedRoute;
   GroupAlert? get activeAlertBanner => _activeAlertBanner;
   List<SeparationWarning> get separationWarnings => List.unmodifiable(_separationWarnings);
   bool get isRecordingPtt => _isRecordingPtt;
@@ -207,6 +209,8 @@ class GroupRideProvider with ChangeNotifier {
       _httpsRelay.onAlertReceived.listen(_onAlertEvent),
       _mqtt.onVoiceReceived.listen(_onVoiceEvent),
       _httpsRelay.onVoiceReceived.listen(_onVoiceEvent),
+      _mqtt.onRouteUpdated.listen(_onRouteEvent),
+      _httpsRelay.onRouteUpdated.listen(_onRouteEvent),
       _mqtt.onRoomConfigUpdated.listen(_onConfigEvent),
       _httpsRelay.onRoomConfigUpdated.listen(_onConfigEvent),
       _mqtt.onConnectionChanged.listen(_onConnEvent),
@@ -276,6 +280,16 @@ class GroupRideProvider with ChangeNotifier {
     _separationAlertMeters = cfg.separationAlertMeters;
     _hostName = cfg.hostName;
     _evaluateSeparations(triggerFeedback: false);
+    notifyListeners();
+  }
+
+  void _onRouteEvent(GroupPlannedRoute route) {
+    if (!_isInGroup) return;
+    if (route.cleared) {
+      _plannedRoute = null;
+    } else {
+      _plannedRoute = route;
+    }
     notifyListeners();
   }
 
@@ -397,6 +411,7 @@ class GroupRideProvider with ChangeNotifier {
     _members.clear();
     _recentAlerts.clear();
     _recentVoices.clear();
+    _plannedRoute = null;
     _activeAlertBanner = null;
     _separationWarnings = [];
     _lastSeparationBuzzAt.clear();
@@ -529,6 +544,41 @@ class GroupRideProvider with ChangeNotifier {
 
   void setAutoPlayVoice(bool enabled) {
     _autoPlayVoice = enabled;
+    notifyListeners();
+  }
+
+  /// Host publishes a shared planned route to all convoy members.
+  void setPlannedRoute(GroupPlannedRoute route) {
+    if (!_isInGroup || !_isHost) return;
+    _plannedRoute = route;
+    if (_useCustomMqtt) {
+      _mqtt.publishPlannedRoute(route);
+    } else {
+      _httpsRelay.publishPlannedRoute(route);
+    }
+    notifyListeners();
+  }
+
+  /// Host clears the shared planned route.
+  void clearPlannedRoute() {
+    if (!_isInGroup || !_isHost) return;
+    final emptyRoute = GroupPlannedRoute(
+      id: _plannedRoute?.id ?? 'cleared',
+      title: '',
+      stops: const [],
+      polylinePoints: const [],
+      distanceMeters: 0,
+      durationSeconds: 0,
+      createdBy: _myDisplayName,
+      cleared: true,
+      updatedAt: DateTime.now(),
+    );
+    _plannedRoute = null;
+    if (_useCustomMqtt) {
+      _mqtt.publishPlannedRoute(emptyRoute);
+    } else {
+      _httpsRelay.publishPlannedRoute(emptyRoute);
+    }
     notifyListeners();
   }
 
@@ -704,6 +754,7 @@ class GroupRideProvider with ChangeNotifier {
     _isConnected = false;
     _roomCode = '';
     _members.clear();
+    _plannedRoute = null;
     _activeAlertBanner = null;
     _separationWarnings = [];
     _lastSeparationBuzzAt.clear();

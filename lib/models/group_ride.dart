@@ -246,6 +246,123 @@ class GroupVoiceMessage {
   }
 }
 
+/// One stop (start, intermediate waypoint, or destination) on a shared convoy route.
+class GroupPlannedStop {
+  final String name;
+  final double latitude;
+  final double longitude;
+
+  const GroupPlannedStop({
+    required this.name,
+    required this.latitude,
+    required this.longitude,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'n': name,
+        'lat': double.parse(latitude.toStringAsFixed(6)),
+        'lng': double.parse(longitude.toStringAsFixed(6)),
+      };
+
+  factory GroupPlannedStop.fromJson(Map<String, dynamic> json) {
+    return GroupPlannedStop(
+      name: (json['n'] ?? 'Điểm dừng').toString(),
+      latitude: (json['lat'] as num?)?.toDouble() ?? 0.0,
+      longitude: (json['lng'] as num?)?.toDouble() ?? 0.0,
+    );
+  }
+}
+
+/// Planned convoy route shared by the Host to all group members (E2EE).
+class GroupPlannedRoute {
+  final String id;
+  final String title;
+  final List<GroupPlannedStop> stops;
+  /// Compact `[lat, lng]` polyline pairs along real roads.
+  final List<List<double>> polylinePoints;
+  final double distanceMeters;
+  final int durationSeconds;
+  final String createdBy;
+  final bool cleared;
+  final DateTime updatedAt;
+
+  const GroupPlannedRoute({
+    required this.id,
+    required this.title,
+    required this.stops,
+    required this.polylinePoints,
+    required this.distanceMeters,
+    required this.durationSeconds,
+    required this.createdBy,
+    this.cleared = false,
+    required this.updatedAt,
+  });
+
+  double get distanceKm => distanceMeters / 1000.0;
+
+  String get formattedDuration {
+    final mins = (durationSeconds / 60).round();
+    if (mins < 60) return '$mins phút';
+    final h = mins ~/ 60;
+    final m = mins % 60;
+    return m == 0 ? '$h giờ' : '${h}g ${m}p';
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        't': title,
+        'st': stops.map((s) => s.toJson()).toList(),
+        'pts': polylinePoints
+            .map((p) => [
+                  double.parse(p[0].toStringAsFixed(5)),
+                  double.parse(p[1].toStringAsFixed(5)),
+                ])
+            .toList(),
+        'd': distanceMeters.round(),
+        'dur': durationSeconds,
+        'by': createdBy,
+        'clr': cleared,
+        'ts': updatedAt.millisecondsSinceEpoch,
+      };
+
+  factory GroupPlannedRoute.fromJson(Map<String, dynamic> json) {
+    final rawStops = json['st'] is List ? json['st'] as List : const [];
+    final rawPts = json['pts'] is List ? json['pts'] as List : const [];
+
+    final stops = <GroupPlannedStop>[];
+    for (final item in rawStops) {
+      if (item is Map<String, dynamic>) {
+        stops.add(GroupPlannedStop.fromJson(item));
+      }
+    }
+
+    final pts = <List<double>>[];
+    for (final p in rawPts) {
+      if (p is List && p.length >= 2) {
+        final lat = (p[0] as num?)?.toDouble();
+        final lng = (p[1] as num?)?.toDouble();
+        if (lat != null && lng != null) {
+          pts.add([lat, lng]);
+        }
+      }
+    }
+
+    return GroupPlannedRoute(
+      id: (json['id'] ?? '').toString(),
+      title: (json['t'] ?? 'Lộ trình đoàn').toString(),
+      stops: stops,
+      polylinePoints: pts,
+      distanceMeters: (json['d'] as num?)?.toDouble() ?? 0.0,
+      durationSeconds: (json['dur'] as num?)?.toInt() ?? 0,
+      createdBy: (json['by'] ?? 'Trưởng đoàn').toString(),
+      cleared: json['clr'] == true,
+      updatedAt: json['ts'] is int
+          ? DateTime.fromMillisecondsSinceEpoch(json['ts'] as int)
+          : DateTime.now(),
+    );
+  }
+}
+
 /// Room-level configuration controlled by the Host (e.g. separation distance threshold).
 class GroupRoomConfig {
   final String roomCode;

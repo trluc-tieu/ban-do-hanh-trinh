@@ -12,6 +12,7 @@ import '../theme/app_theme.dart';
 import '../widgets/add_waypoint_dialog.dart';
 import '../widgets/goong_map_widget.dart';
 import '../widgets/group_ride_sheet.dart';
+import '../widgets/group_route_planner_sheet.dart';
 import '../widgets/pending_stay_dialog.dart';
 import '../widgets/vehicle_picker_sheet.dart';
 import 'settings_screen.dart';
@@ -347,6 +348,7 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
             activePoints: isRecording ? tracking.currentPoints : null,
             waypoints: visibleWaypoints,
             groupMembers: group.isInGroup ? group.otherMembersOnMap : null,
+            plannedRoute: group.isInGroup ? group.plannedRoute : null,
             onGroupMemberTap: (member) {
               GroupRideSheet.show(context, onFocusLocation: _focusMapOn);
             },
@@ -416,6 +418,44 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
                         ),
                       ),
                       const Icon(Icons.arrow_forward_ios, color: Colors.white, size: 13),
+                    ],
+                  ),
+                ),
+              ),
+            )
+          else if (group.isInGroup && group.plannedRoute != null)
+            Positioned(
+              top: topCardOffset,
+              left: isCompactLandscape ? 12 : 14,
+              right: isCompactLandscape ? null : 14,
+              width: isCompactLandscape ? 320 : null,
+              child: GestureDetector(
+                onTap: () => GroupRoutePlannerSheet.show(context, onFocusLocation: _focusMapOn),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0F172A).withValues(alpha: 0.90),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: Colors.amber.withValues(alpha: 0.6), width: 1),
+                    boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 6)],
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.alt_route_rounded, color: Colors.amber, size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '${group.plannedRoute!.title} (${group.plannedRoute!.distanceKm.toStringAsFixed(1)} km)',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                      const Icon(Icons.chevron_right_rounded, color: Colors.amber, size: 18),
                     ],
                   ),
                 ),
