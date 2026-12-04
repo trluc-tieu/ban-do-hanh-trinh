@@ -17,6 +17,7 @@ import 'package:ban_do_hanh_trinh/services/compass_service.dart';
 import 'package:ban_do_hanh_trinh/services/exploration_calculator.dart';
 import 'package:ban_do_hanh_trinh/services/goong_service.dart';
 import 'package:ban_do_hanh_trinh/services/group_crypto_service.dart';
+import 'package:ban_do_hanh_trinh/services/group_https_relay_service.dart';
 import 'package:ban_do_hanh_trinh/services/group_route_service.dart';
 import 'package:ban_do_hanh_trinh/services/location_service.dart';
 import 'package:ban_do_hanh_trinh/services/nearby_places_service.dart';
@@ -1127,6 +1128,43 @@ void main() {
       expect(restored.polylinePoints.length, 120);
       expect(restored.distanceKm, closeTo(305.0, 0.1));
       expect(restored.formattedDuration, '6 giờ');
+    });
+
+    test('GroupHttpsRelayService chunks large PTT voice under 4KB and reassembles cleanly', () async {
+      final largeBase64 = List.filled(8500, 'A').join();
+      final voice = GroupVoiceMessage(
+        id: 'voice-chunk-1',
+        senderId: 'm1',
+        senderName: 'Trưởng đoàn',
+        audioBase64: largeBase64,
+        durationMs: 4200,
+        timestamp: DateTime(2026, 12, 4, 22, 0),
+      );
+
+      final envelopes = GroupHttpsRelayService.buildVoiceEnvelopes(voice, 'K7M4P9');
+      expect(envelopes.length, greaterThan(1));
+      for (final env in envelopes) {
+        final cipher = GroupCryptoService.encryptJson(env, 'K7M4P9');
+        expect(cipher.length, lessThanOrEqualTo(GroupHttpsRelayService.maxInlineCipherChars));
+      }
+
+      final relay = GroupHttpsRelayService();
+      final received = <GroupVoiceMessage>[];
+      final sub = relay.onVoiceReceived.listen(received.add);
+
+      // Deliver chunks out of order to verify reassembly robustness.
+      for (final env in envelopes.reversed) {
+        relay.handleDecryptedEnvelope(env);
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      expect(received.length, 1);
+      expect(received.first.id, 'voice-chunk-1');
+      expect(received.first.audioBase64, largeBase64);
+      expect(received.first.durationMs, 4200);
+
+      await sub.cancel();
+      relay.dispose();
     });
   });
 }

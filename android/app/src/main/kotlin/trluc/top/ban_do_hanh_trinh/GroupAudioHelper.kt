@@ -55,7 +55,7 @@ object GroupAudioHelper {
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 setAudioSamplingRate(16000)
-                setAudioEncodingBitRate(24000)
+                setAudioEncodingBitRate(12000)
                 setAudioChannels(1)
                 setMaxDuration(15000)
                 setOutputFile(outFile.absolutePath)

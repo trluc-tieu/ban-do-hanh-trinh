@@ -17,6 +17,11 @@ import 'group_crypto_service.dart';
 class GroupHttpsRelayService {
   static const String defaultRelayBase = 'https://ntfy.sh';
   static const String defaultWsBase = 'wss://ntfy.sh';
+  /// ntfy.sh converts any POST body > 4096 bytes into a file attachment,
+  /// and anonymous file downloads on ntfy.sh return 404. Keep all inline
+  /// encrypted frames strictly <= 3900 bytes.
+  static const int maxInlineCipherChars = 3900;
+  static const int _voiceChunkRawChars = 2400;
 
   WebSocket? _ws;
   StreamSubscription? _wsSub;
@@ -28,6 +33,7 @@ class GroupHttpsRelayService {
   bool _shouldStayConnected = false;
   bool _connected = false;
   String? _lastError;
+  final Map<String, _VoiceChunkBuffer> _voiceChunkBuffers = {};
 
   final _memberController = StreamController<GroupMember>.broadcast();
   final _memberLeftController = StreamController<String>.broadcast();
@@ -150,59 +156,149 @@ class GroupHttpsRelayService {
       final decoded = GroupCryptoService.decryptJson(wireCipher, _roomCode);
       if (decoded == null) return;
 
-      final kind = decoded['k']?.toString();
-      final data = decoded['d'];
-      if (data is! Map<String, dynamic>) return;
-
-      switch (kind) {
-        case 'm':
-          final member = GroupMember.fromJson(data);
-          if (member.memberId.isNotEmpty && !_memberController.isClosed) {
-            _memberController.add(member);
-          }
-          break;
-        case 'leave':
-          final leftId = data['id']?.toString() ?? '';
-          if (leftId.isNotEmpty && !_memberLeftController.isClosed) {
-            _memberLeftController.add(leftId);
-          }
-          break;
-        case 'alert':
-          final alert = GroupAlert.fromJson(data);
-          if (alert.id.isNotEmpty && !_alertController.isClosed) {
-            _alertController.add(alert);
-          }
-          break;
-        case 'ptt':
-          final voice = GroupVoiceMessage.fromJson(data);
-          if (voice.id.isNotEmpty && voice.audioBase64.isNotEmpty && !_voiceController.isClosed) {
-            _voiceController.add(voice);
-          }
-          break;
-        case 'route':
-          final route = GroupPlannedRoute.fromJson(data);
-          if (!_routeController.isClosed) {
-            _routeController.add(route);
-          }
-          break;
-        case 'cfg':
-          final cfg = GroupRoomConfig.fromJson(data);
-          if (!_configController.isClosed) {
-            _configController.add(cfg);
-          }
-          break;
-      }
+      handleDecryptedEnvelope(decoded);
     } catch (_) {}
   }
 
-  Future<void> _publishEnvelope(String kind, Map<String, dynamic> data) async {
-    if (_hashedTopic.isEmpty || _httpClient == null) return;
-    try {
-      final cipher = GroupCryptoService.encryptJson(
-        {'k': kind, 'd': data},
-        _roomCode,
+  /// Processes a decrypted E2EE envelope (including multi-chunk `ptt_c` voice clips).
+  void handleDecryptedEnvelope(Map<String, dynamic> decoded) {
+    final kind = decoded['k']?.toString();
+    final data = decoded['d'];
+    if (data is! Map<String, dynamic>) return;
+
+    switch (kind) {
+      case 'm':
+        final member = GroupMember.fromJson(data);
+        if (member.memberId.isNotEmpty && !_memberController.isClosed) {
+          _memberController.add(member);
+        }
+        break;
+      case 'leave':
+        final leftId = data['id']?.toString() ?? '';
+        if (leftId.isNotEmpty && !_memberLeftController.isClosed) {
+          _memberLeftController.add(leftId);
+        }
+        break;
+      case 'alert':
+        final alert = GroupAlert.fromJson(data);
+        if (alert.id.isNotEmpty && !_alertController.isClosed) {
+          _alertController.add(alert);
+        }
+        break;
+      case 'ptt':
+        final voice = GroupVoiceMessage.fromJson(data);
+        if (voice.id.isNotEmpty && voice.audioBase64.isNotEmpty && !_voiceController.isClosed) {
+          _voiceController.add(voice);
+        }
+        break;
+      case 'ptt_c':
+        _handleVoiceChunk(data);
+        break;
+      case 'route':
+        final route = GroupPlannedRoute.fromJson(data);
+        if (!_routeController.isClosed) {
+          _routeController.add(route);
+        }
+        break;
+      case 'cfg':
+        final cfg = GroupRoomConfig.fromJson(data);
+        if (!_configController.isClosed) {
+          _configController.add(cfg);
+        }
+        break;
+    }
+  }
+
+  void _handleVoiceChunk(Map<String, dynamic> data) {
+    final id = data['id']?.toString() ?? '';
+    final index = (data['i'] as num?)?.toInt() ?? -1;
+    final total = (data['n'] as num?)?.toInt() ?? 0;
+    final chunk = data['c']?.toString() ?? '';
+    if (id.isEmpty || index < 0 || total <= 0 || index >= total || chunk.isEmpty) {
+      return;
+    }
+
+    // Evict stale incomplete voice buffers older than 45s.
+    final now = DateTime.now();
+    _voiceChunkBuffers.removeWhere(
+      (_, buf) => now.difference(buf.createdAt).inSeconds > 45,
+    );
+
+    final buf = _voiceChunkBuffers.putIfAbsent(
+      id,
+      () => _VoiceChunkBuffer(
+        id: id,
+        senderId: data['s']?.toString() ?? '',
+        senderName: data['sn']?.toString() ?? 'Thành viên',
+        durationMs: (data['dur'] as num?)?.toInt() ?? 0,
+        timestampMs: (data['t'] as num?)?.toInt() ?? now.millisecondsSinceEpoch,
+        totalChunks: total,
+        createdAt: now,
+      ),
+    );
+
+    buf.chunks[index] = chunk;
+    if (buf.chunks.length == buf.totalChunks) {
+      _voiceChunkBuffers.remove(id);
+      final joined = StringBuffer();
+      for (int i = 0; i < buf.totalChunks; i++) {
+        final part = buf.chunks[i];
+        if (part == null) return;
+        joined.write(part);
+      }
+      final voice = GroupVoiceMessage(
+        id: buf.id,
+        senderId: buf.senderId,
+        senderName: buf.senderName,
+        audioBase64: joined.toString(),
+        durationMs: buf.durationMs,
+        timestamp: DateTime.fromMillisecondsSinceEpoch(buf.timestampMs),
       );
-      await _httpClient!
+      if (voice.audioBase64.isNotEmpty && !_voiceController.isClosed) {
+        _voiceController.add(voice);
+      }
+    }
+  }
+
+  /// Splits a voice message into inline-safe encrypted envelopes so every
+  /// frame stays under ntfy.sh's 4096-byte attachment threshold.
+  static List<Map<String, dynamic>> buildVoiceEnvelopes(
+    GroupVoiceMessage voice,
+    String roomCode,
+  ) {
+    final singleEnvelope = {'k': 'ptt', 'd': voice.toJson()};
+    final singleCipher = GroupCryptoService.encryptJson(singleEnvelope, roomCode);
+    if (singleCipher.length <= maxInlineCipherChars) {
+      return [singleEnvelope];
+    }
+
+    final audio = voice.audioBase64;
+    final total = (audio.length / _voiceChunkRawChars).ceil().clamp(1, 100);
+    final envelopes = <Map<String, dynamic>>[];
+    for (int i = 0; i < total; i++) {
+      final start = i * _voiceChunkRawChars;
+      final end = (start + _voiceChunkRawChars).clamp(0, audio.length);
+      envelopes.add({
+        'k': 'ptt_c',
+        'd': {
+          'id': voice.id,
+          'i': i,
+          'n': total,
+          's': voice.senderId,
+          'sn': voice.senderName,
+          'dur': voice.durationMs,
+          't': voice.timestamp.millisecondsSinceEpoch,
+          'c': audio.substring(start, end),
+        },
+      });
+    }
+    return envelopes;
+  }
+
+  Future<bool> _postCipher(String cipher) async {
+    if (_hashedTopic.isEmpty || _httpClient == null) return false;
+    try {
+      final resp = await _httpClient!
           .post(
             Uri.parse('$defaultRelayBase/$_hashedTopic'),
             headers: {
@@ -211,8 +307,25 @@ class GroupHttpsRelayService {
             },
             body: cipher,
           )
-          .timeout(const Duration(seconds: 6));
-    } catch (_) {}
+          .timeout(const Duration(seconds: 8));
+      if (resp.statusCode >= 400) {
+        _lastError = 'Relay HTTP ${resp.statusCode}';
+        return false;
+      }
+      return true;
+    } catch (e) {
+      _lastError = e.toString();
+      return false;
+    }
+  }
+
+  Future<void> _publishEnvelope(String kind, Map<String, dynamic> data) async {
+    if (_hashedTopic.isEmpty || _httpClient == null) return;
+    final cipher = GroupCryptoService.encryptJson(
+      {'k': kind, 'd': data},
+      _roomCode,
+    );
+    await _postCipher(cipher);
   }
 
   void publishMember(GroupMember member) {
@@ -231,8 +344,17 @@ class GroupHttpsRelayService {
     _publishEnvelope('alert', alert.toJson());
   }
 
-  void publishVoiceMessage(GroupVoiceMessage voice) {
-    _publishEnvelope('ptt', voice.toJson());
+  Future<void> publishVoiceMessage(GroupVoiceMessage voice) async {
+    if (_hashedTopic.isEmpty || _httpClient == null) return;
+    final envelopes = buildVoiceEnvelopes(voice, _roomCode);
+    for (int i = 0; i < envelopes.length; i++) {
+      final cipher = GroupCryptoService.encryptJson(envelopes[i], _roomCode);
+      final ok = await _postCipher(cipher);
+      if (!ok) break;
+      if (i + 1 < envelopes.length) {
+        await Future<void>.delayed(const Duration(milliseconds: 35));
+      }
+    }
   }
 
   void publishPlannedRoute(GroupPlannedRoute route) {
@@ -243,6 +365,7 @@ class GroupHttpsRelayService {
     _shouldStayConnected = false;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    _voiceChunkBuffers.clear();
     await _wsSub?.cancel();
     _wsSub = null;
     try {
@@ -267,4 +390,25 @@ class GroupHttpsRelayService {
     _configController.close();
     _connectionController.close();
   }
+}
+
+class _VoiceChunkBuffer {
+  final String id;
+  final String senderId;
+  final String senderName;
+  final int durationMs;
+  final int timestampMs;
+  final int totalChunks;
+  final DateTime createdAt;
+  final Map<int, String> chunks = {};
+
+  _VoiceChunkBuffer({
+    required this.id,
+    required this.senderId,
+    required this.senderName,
+    required this.durationMs,
+    required this.timestampMs,
+    required this.totalChunks,
+    required this.createdAt,
+  });
 }
