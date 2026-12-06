@@ -1166,5 +1166,48 @@ void main() {
       await sub.cancel();
       relay.dispose();
     });
+
+    test('GroupHttpsRelayService chunks large planned routes under 4KB and reassembles cleanly', () async {
+      final largePts = List.generate(180, (i) => [10.776123 + i * 0.005123, 106.700987 + i * 0.005321]);
+      final route = GroupPlannedRoute(
+        id: 'route-chunk-1',
+        title: 'Sài Gòn → Nha Trang',
+        stops: const [
+          GroupPlannedStop(name: 'Sài Gòn', latitude: 10.776123, longitude: 106.700987),
+          GroupPlannedStop(name: 'Phan Thiết', latitude: 10.928456, longitude: 108.102345),
+          GroupPlannedStop(name: 'Nha Trang', latitude: 12.238789, longitude: 109.196654),
+        ],
+        polylinePoints: largePts,
+        distanceMeters: 430000,
+        durationSeconds: 32000,
+        createdBy: 'Trưởng đoàn',
+        updatedAt: DateTime(2026, 12, 6, 8, 0),
+      );
+
+      final envelopes = GroupHttpsRelayService.buildRouteEnvelopes(route, 'K7M4P9');
+      expect(envelopes.length, greaterThan(1));
+      for (final env in envelopes) {
+        final cipher = GroupCryptoService.encryptJson(env, 'K7M4P9');
+        expect(cipher.length, lessThanOrEqualTo(GroupHttpsRelayService.maxInlineCipherChars));
+      }
+
+      final relay = GroupHttpsRelayService();
+      final received = <GroupPlannedRoute>[];
+      final sub = relay.onRouteUpdated.listen(received.add);
+
+      for (final env in envelopes.reversed) {
+        relay.handleDecryptedEnvelope(env);
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      expect(received.length, 1);
+      expect(received.first.id, 'route-chunk-1');
+      expect(received.first.title, 'Sài Gòn → Nha Trang');
+      expect(received.first.polylinePoints.length, 180);
+      expect(received.first.stops.length, 3);
+
+      await sub.cancel();
+      relay.dispose();
+    });
   });
 }

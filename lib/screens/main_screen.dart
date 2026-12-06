@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import '../providers/group_ride_provider.dart';
 import '../providers/map_settings_provider.dart';
 import '../providers/tracking_provider.dart';
 import '../providers/trip_provider.dart';
@@ -18,8 +20,21 @@ class MainScreen extends StatefulWidget {
 }
 
 class _MainScreenState extends State<MainScreen> {
+  static const MethodChannel _overlayChannel = MethodChannel('trluc.top/group_overlay');
   int _currentIndex = 0;
   String _lastSyncSignature = '';
+
+  Future<void> _handleRootBack(BuildContext context) async {
+    final tracking = Provider.of<TrackingProvider>(context, listen: false);
+    final group = Provider.of<GroupRideProvider>(context, listen: false);
+    if (tracking.isRecording || tracking.backgroundMonitoringEnabled || group.isInGroup) {
+      try {
+        await _overlayChannel.invokeMethod('moveToBackground');
+        return;
+      } catch (_) {}
+    }
+    await SystemNavigator.pop();
+  }
 
   void _syncTrackingConfig(BuildContext context) {
     final settings = Provider.of<MapSettingsProvider>(context);
@@ -84,89 +99,97 @@ class _MainScreenState extends State<MainScreen> {
       ],
     );
 
-    if (isCompactLandscape) {
-      return Scaffold(
-        body: Row(
-          children: [
-            NavigationRail(
+    final Widget scaffold = isCompactLandscape
+        ? Scaffold(
+            body: Row(
+              children: [
+                NavigationRail(
+                  selectedIndex: _currentIndex,
+                  onDestinationSelected: (index) {
+                    setState(() => _currentIndex = index);
+                  },
+                  labelType: NavigationRailLabelType.all,
+                  minWidth: 64,
+                  destinations: const [
+                    NavigationRailDestination(
+                      icon: Icon(Icons.map_outlined),
+                      selectedIcon: Icon(Icons.map_rounded, color: AppTheme.primary),
+                      label: Text('Bản Đồ', style: TextStyle(fontSize: 10.5)),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.military_tech_outlined),
+                      selectedIcon: Icon(Icons.military_tech_rounded, color: AppTheme.primary),
+                      label: Text('Khám Phá', style: TextStyle(fontSize: 10.5)),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.photo_library_outlined),
+                      selectedIcon: Icon(Icons.photo_library_rounded, color: AppTheme.primary),
+                      label: Text('Ảnh', style: TextStyle(fontSize: 10.5)),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.bar_chart_outlined),
+                      selectedIcon: Icon(Icons.bar_chart_rounded, color: AppTheme.primary),
+                      label: Text('Thống Kê', style: TextStyle(fontSize: 10.5)),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.history_outlined),
+                      selectedIcon: Icon(Icons.history_rounded, color: AppTheme.primary),
+                      label: Text('Lịch Sử', style: TextStyle(fontSize: 10.5)),
+                    ),
+                  ],
+                ),
+                const VerticalDivider(width: 1, thickness: 1),
+                Expanded(child: stackBody),
+              ],
+            ),
+          )
+        : Scaffold(
+            body: stackBody,
+            bottomNavigationBar: NavigationBar(
+              height: 68,
+              labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
               selectedIndex: _currentIndex,
               onDestinationSelected: (index) {
                 setState(() => _currentIndex = index);
               },
-              labelType: NavigationRailLabelType.all,
-              minWidth: 64,
               destinations: const [
-                NavigationRailDestination(
+                NavigationDestination(
                   icon: Icon(Icons.map_outlined),
                   selectedIcon: Icon(Icons.map_rounded, color: AppTheme.primary),
-                  label: Text('Bản Đồ', style: TextStyle(fontSize: 10.5)),
+                  label: 'Bản Đồ',
                 ),
-                NavigationRailDestination(
+                NavigationDestination(
                   icon: Icon(Icons.military_tech_outlined),
                   selectedIcon: Icon(Icons.military_tech_rounded, color: AppTheme.primary),
-                  label: Text('Khám Phá', style: TextStyle(fontSize: 10.5)),
+                  label: 'Khám Phá',
                 ),
-                NavigationRailDestination(
+                NavigationDestination(
                   icon: Icon(Icons.photo_library_outlined),
                   selectedIcon: Icon(Icons.photo_library_rounded, color: AppTheme.primary),
-                  label: Text('Ảnh', style: TextStyle(fontSize: 10.5)),
+                  label: 'Ảnh',
                 ),
-                NavigationRailDestination(
+                NavigationDestination(
                   icon: Icon(Icons.bar_chart_outlined),
                   selectedIcon: Icon(Icons.bar_chart_rounded, color: AppTheme.primary),
-                  label: Text('Thống Kê', style: TextStyle(fontSize: 10.5)),
+                  label: 'Thống Kê',
                 ),
-                NavigationRailDestination(
+                NavigationDestination(
                   icon: Icon(Icons.history_outlined),
                   selectedIcon: Icon(Icons.history_rounded, color: AppTheme.primary),
-                  label: Text('Lịch Sử', style: TextStyle(fontSize: 10.5)),
+                  label: 'Lịch Sử',
                 ),
               ],
             ),
-            const VerticalDivider(width: 1, thickness: 1),
-            Expanded(child: stackBody),
-          ],
-        ),
-      );
-    }
+          );
 
-    return Scaffold(
-      body: stackBody,
-      bottomNavigationBar: NavigationBar(
-        height: 68,
-        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-        selectedIndex: _currentIndex,
-        onDestinationSelected: (index) {
-          setState(() => _currentIndex = index);
-        },
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.map_outlined),
-            selectedIcon: Icon(Icons.map_rounded, color: AppTheme.primary),
-            label: 'Bản Đồ',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.military_tech_outlined),
-            selectedIcon: Icon(Icons.military_tech_rounded, color: AppTheme.primary),
-            label: 'Khám Phá',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.photo_library_outlined),
-            selectedIcon: Icon(Icons.photo_library_rounded, color: AppTheme.primary),
-            label: 'Ảnh',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.bar_chart_outlined),
-            selectedIcon: Icon(Icons.bar_chart_rounded, color: AppTheme.primary),
-            label: 'Thống Kê',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.history_outlined),
-            selectedIcon: Icon(Icons.history_rounded, color: AppTheme.primary),
-            label: 'Lịch Sử',
-          ),
-        ],
-      ),
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          _handleRootBack(context);
+        }
+      },
+      child: scaffold,
     );
   }
 }

@@ -2,12 +2,16 @@ package trluc.top.ban_do_hanh_trinh
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.media.ToneGenerator
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import java.io.File
 import java.io.FileOutputStream
 
@@ -18,6 +22,8 @@ object GroupAudioHelper {
     private var lastVoiceMs: Long = 0L
     private var hasHeardSpeech: Boolean = false
     private var player: MediaPlayer? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var audioManagerRef: AudioManager? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private var vadRunnable: Runnable? = null
@@ -160,10 +166,12 @@ object GroupAudioHelper {
     fun playAudioBytes(context: Context, bytes: ByteArray, onComplete: () -> Unit) {
         stopPlayback()
         try {
+            requestTransientAudioFocus(context)
             val tmpFile = File(context.cacheDir, "ptt_play_${System.currentTimeMillis()}.m4a")
             FileOutputStream(tmpFile).use { it.write(bytes) }
 
             val mp = MediaPlayer().apply {
+                setWakeMode(context.applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
                 setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -175,12 +183,14 @@ object GroupAudioHelper {
                     try { it.release() } catch (_: Exception) {}
                     try { tmpFile.delete() } catch (_: Exception) {}
                     if (player == it) player = null
+                    abandonTransientAudioFocus()
                     onComplete()
                 }
                 setOnErrorListener { mediaPlayer, _, _ ->
                     try { mediaPlayer.release() } catch (_: Exception) {}
                     try { tmpFile.delete() } catch (_: Exception) {}
                     if (player == mediaPlayer) player = null
+                    abandonTransientAudioFocus()
                     onComplete()
                     true
                 }
@@ -190,8 +200,72 @@ object GroupAudioHelper {
             player = mp
         } catch (e: Exception) {
             e.printStackTrace()
+            abandonTransientAudioFocus()
             onComplete()
         }
+    }
+
+    fun playAlertTone(context: Context, urgent: Boolean) {
+        Thread {
+            try {
+                requestTransientAudioFocus(context)
+                val tone = ToneGenerator(AudioManager.STREAM_MUSIC, if (urgent) 95 else 82)
+                if (urgent) {
+                    tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 260)
+                    Thread.sleep(320)
+                    tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 260)
+                    Thread.sleep(320)
+                } else {
+                    tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 220)
+                    Thread.sleep(260)
+                }
+                tone.release()
+            } catch (_: Exception) {
+            } finally {
+                if (player == null) {
+                    abandonTransientAudioFocus()
+                }
+            }
+        }.start()
+    }
+
+    private fun requestTransientAudioFocus(context: Context) {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            audioManagerRef = am
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .build()
+                focusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+                )
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun abandonTransientAudioFocus() {
+        try {
+            val am = audioManagerRef ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest?.let { am.abandonAudioFocusRequest(it) }
+                focusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(null)
+            }
+        } catch (_: Exception) {}
     }
 
     @Synchronized
@@ -205,5 +279,6 @@ object GroupAudioHelper {
         } catch (_: Exception) {
         }
         player = null
+        abandonTransientAudioFocus()
     }
 }

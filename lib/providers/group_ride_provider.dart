@@ -33,6 +33,7 @@ class SeparationWarning {
 /// - Runs anti-separation watchdog & handles 1-tap SOS/Fuel/Rest/Wait alerts.
 class GroupRideProvider with ChangeNotifier {
   static const MethodChannel _audioChannel = MethodChannel('trluc.top/group_audio');
+  static const MethodChannel _overlayChannel = MethodChannel('trluc.top/group_overlay');
 
   final GroupMqttService _mqtt = GroupMqttService();
   final GroupHttpsRelayService _httpsRelay = GroupHttpsRelayService();
@@ -73,6 +74,8 @@ class GroupRideProvider with ChangeNotifier {
   bool _isRecordingPtt = false;
   bool _isPlayingPtt = false;
   bool _autoPlayVoice = true;
+  bool _bubbleEnabled = true;
+  bool _hasOverlayPermission = false;
   String? _activeSpeakerName;
 
   final List<StreamSubscription<dynamic>> _transportSubs = [];
@@ -120,18 +123,42 @@ class GroupRideProvider with ChangeNotifier {
   bool get isRecordingPtt => _isRecordingPtt;
   bool get isPlayingPtt => _isPlayingPtt;
   bool get autoPlayVoice => _autoPlayVoice;
+  bool get bubbleEnabled => _bubbleEnabled;
+  bool get hasOverlayPermission => _hasOverlayPermission;
   String? get activeSpeakerName => _activeSpeakerName;
 
   GroupRideProvider() {
     _loadProfile();
     _bindMqttStreams();
     _audioChannel.setMethodCallHandler(_handleAudioChannelCall);
+    _overlayChannel.setMethodCallHandler(_handleOverlayChannelCall);
+  }
+
+  Future<dynamic> _handleOverlayChannelCall(MethodCall call) async {
+    if (call.method == 'onOverlayAction') {
+      final args = call.arguments;
+      if (args is Map) {
+        final action = args['action']?.toString();
+        final arg = args['arg']?.toString();
+        if (action == 'sendAlert' && arg != null) {
+          final type = GroupAlertType.values.firstWhere(
+            (e) => e.name == arg,
+            orElse: () => GroupAlertType.wait,
+          );
+          sendAlert(type);
+        } else if (action == 'togglePtt') {
+          await togglePushToTalk();
+        }
+      }
+    }
+    return null;
   }
 
   Future<dynamic> _handleAudioChannelCall(MethodCall call) async {
     if (call.method == 'onPttAutoStopped') {
       if (!_isRecordingPtt) return null;
       _isRecordingPtt = false;
+      _syncOverlayState();
       final args = call.arguments;
       if (args is Map) {
         final rawBytes = args['bytes'];
@@ -180,8 +207,89 @@ class GroupRideProvider with ChangeNotifier {
       _myDisplayName = prefs.getString('group_display_name') ?? _myDisplayName;
       _myPhoneNumber = prefs.getString('group_phone_number') ?? '';
       _separationAlertMeters = prefs.getDouble('group_separation_meters') ?? 1500.0;
+      _bubbleEnabled = prefs.getBool('group_bubble_enabled') ?? true;
+      await checkOverlayPermission();
       notifyListeners();
     } catch (_) {}
+  }
+
+  Future<bool> checkOverlayPermission() async {
+    try {
+      _hasOverlayPermission =
+          await _overlayChannel.invokeMethod<bool>('hasOverlayPermission') ?? false;
+    } catch (_) {
+      _hasOverlayPermission = false;
+    }
+    return _hasOverlayPermission;
+  }
+
+  Future<void> requestOverlayPermission() async {
+    try {
+      await _overlayChannel.invokeMethod('requestOverlayPermission');
+    } catch (_) {}
+  }
+
+  Future<void> setBubbleEnabled(bool enabled) async {
+    _bubbleEnabled = enabled;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('group_bubble_enabled', enabled);
+    } catch (_) {}
+    if (_isInGroup) {
+      if (enabled) {
+        await checkOverlayPermission();
+      }
+      _syncOverlayState();
+    }
+    notifyListeners();
+  }
+
+  Map<String, dynamic> _buildOverlayPayload() {
+    final alertsPayload = _recentAlerts.take(15).map((a) {
+      final hh = a.timestamp.hour.toString().padLeft(2, '0');
+      final mm = a.timestamp.minute.toString().padLeft(2, '0');
+      return <String, String>{
+        'emoji': a.type.emoji,
+        'sender': a.senderName,
+        'title': a.type.label,
+        'msg': a.note ?? '',
+        'time': '$hh:$mm',
+        'urgent': a.type.isUrgent ? '1' : '0',
+      };
+    }).toList();
+    return {
+      'roomCode': _roomCode,
+      'showBubble': _bubbleEnabled,
+      'pttRecording': _isRecordingPtt,
+      'alerts': alertsPayload,
+    };
+  }
+
+  Future<void> _startOverlayService() async {
+    await checkOverlayPermission();
+    try {
+      await _overlayChannel.invokeMethod('startOverlayService', _buildOverlayPayload());
+    } catch (_) {}
+  }
+
+  void _syncOverlayState() {
+    if (!_isInGroup) return;
+    _overlayChannel.invokeMethod('updateOverlayState', _buildOverlayPayload()).catchError((_) {});
+  }
+
+  Future<void> _stopOverlayService() async {
+    try {
+      await _overlayChannel.invokeMethod('stopOverlayService');
+    } catch (_) {}
+  }
+
+  void _showOverlayHeadsUp(String title, String body, {bool urgent = false}) {
+    if (!_isInGroup || !_bubbleEnabled) return;
+    _overlayChannel.invokeMethod('showHeadsUp', {
+      'title': title,
+      'body': body,
+      'urgent': urgent,
+    }).catchError((_) {});
   }
 
   Future<void> _saveProfile(String displayName, String phone) async {
@@ -220,9 +328,19 @@ class GroupRideProvider with ChangeNotifier {
 
   void _onMemberEvent(GroupMember member) {
     if (!_isInGroup) return;
+    final isNewMember =
+        member.memberId != _myMemberId && !_members.containsKey(member.memberId);
     _members[member.memberId] = member;
     if (member.isHost) {
       _hostName = member.displayName;
+    }
+    // Automatically sync the active convoy route when a new teammate joins.
+    if (isNewMember && _isHost && _plannedRoute != null) {
+      if (_useCustomMqtt) {
+        _mqtt.publishPlannedRoute(_plannedRoute!);
+      } else {
+        _httpsRelay.publishPlannedRoute(_plannedRoute!);
+      }
     }
     _evaluateSeparations(triggerFeedback: false);
     notifyListeners();
@@ -248,7 +366,16 @@ class GroupRideProvider with ChangeNotifier {
     if (alert.senderId != _myMemberId) {
       _activeAlertBanner = alert;
       _triggerUrgentFeedback(urgent: alert.type.isUrgent);
+      _audioChannel
+          .invokeMethod('playAlertTone', {'urgent': alert.type.isUrgent})
+          .catchError((_) {});
+      _showOverlayHeadsUp(
+        '${alert.type.emoji} ${alert.senderName}',
+        alert.note?.isNotEmpty == true ? '${alert.type.label}: ${alert.note}' : alert.type.label,
+        urgent: alert.type.isUrgent,
+      );
     }
+    _syncOverlayState();
     notifyListeners();
   }
 
@@ -263,11 +390,17 @@ class GroupRideProvider with ChangeNotifier {
       _recentVoices.removeLast();
     }
 
-    if (voice.senderId != _myMemberId && _autoPlayVoice) {
-      playVoiceMessage(voice);
-    } else {
-      notifyListeners();
+    if (voice.senderId != _myMemberId) {
+      _showOverlayHeadsUp(
+        '🎙️ ${voice.senderName}',
+        'Vừa gửi tin nhắn bộ đàm (${(voice.durationMs / 1000).toStringAsFixed(1)}s)',
+      );
+      if (_autoPlayVoice) {
+        playVoiceMessage(voice);
+        return;
+      }
     }
+    notifyListeners();
   }
 
   void _onConfigEvent(GroupRoomConfig cfg) {
@@ -440,6 +573,7 @@ class GroupRideProvider with ChangeNotifier {
     _publishCurrentState(force: true);
     _startStandaloneGpsIfNeeded();
     _startWatchdog();
+    _startOverlayService();
     notifyListeners();
     return true;
   }
@@ -534,6 +668,7 @@ class GroupRideProvider with ChangeNotifier {
       _httpsRelay.publishAlert(alert);
     }
     HapticFeedback.mediumImpact();
+    _syncOverlayState();
     notifyListeners();
   }
 
@@ -608,6 +743,7 @@ class GroupRideProvider with ChangeNotifier {
       if (started) {
         _isRecordingPtt = true;
         HapticFeedback.mediumImpact();
+        _syncOverlayState();
         notifyListeners();
       }
       return started;
@@ -630,6 +766,7 @@ class GroupRideProvider with ChangeNotifier {
   Future<bool> stopAndSendPushToTalk() async {
     if (!_isRecordingPtt) return false;
     _isRecordingPtt = false;
+    _syncOverlayState();
     notifyListeners();
 
     try {
@@ -758,6 +895,7 @@ class GroupRideProvider with ChangeNotifier {
     _activeAlertBanner = null;
     _separationWarnings = [];
     _lastSeparationBuzzAt.clear();
+    await _stopOverlayService();
     notifyListeners();
   }
 

@@ -34,6 +34,7 @@ class GroupHttpsRelayService {
   bool _connected = false;
   String? _lastError;
   final Map<String, _VoiceChunkBuffer> _voiceChunkBuffers = {};
+  final Map<String, _RouteChunkBuffer> _routeChunkBuffers = {};
 
   final _memberController = StreamController<GroupMember>.broadcast();
   final _memberLeftController = StreamController<String>.broadcast();
@@ -200,6 +201,9 @@ class GroupHttpsRelayService {
           _routeController.add(route);
         }
         break;
+      case 'route_c':
+        _handleRouteChunk(data);
+        break;
       case 'cfg':
         final cfg = GroupRoomConfig.fromJson(data);
         if (!_configController.isClosed) {
@@ -260,6 +264,58 @@ class GroupHttpsRelayService {
     }
   }
 
+  void _handleRouteChunk(Map<String, dynamic> data) {
+    final id = data['id']?.toString() ?? '';
+    final index = (data['i'] as num?)?.toInt() ?? -1;
+    final total = (data['n'] as num?)?.toInt() ?? 0;
+    final chunk = data['c']?.toString() ?? '';
+    if (id.isEmpty || index < 0 || total <= 0 || index >= total || chunk.isEmpty) {
+      return;
+    }
+
+    final now = DateTime.now();
+    _routeChunkBuffers.removeWhere(
+      (_, buf) => now.difference(buf.createdAt).inSeconds > 45,
+    );
+
+    final buf = _routeChunkBuffers.putIfAbsent(
+      id,
+      () => _RouteChunkBuffer(totalChunks: total, createdAt: now),
+    );
+    buf.chunks[index] = chunk;
+
+    if (buf.chunks.length == buf.totalChunks) {
+      _routeChunkBuffers.remove(id);
+      final joined = StringBuffer();
+      for (int i = 0; i < buf.totalChunks; i++) {
+        final part = buf.chunks[i];
+        if (part == null) return;
+        joined.write(part);
+      }
+      try {
+        final jsonStr = utf8.decode(base64Decode(joined.toString()));
+        final map = jsonDecode(jsonStr);
+        if (map is Map<String, dynamic>) {
+          final route = GroupPlannedRoute.fromJson(map);
+          if (!_routeController.isClosed) {
+            _routeController.add(route);
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  static List<String> _splitStringChunks(String text, int chunkSize) {
+    final total = (text.length / chunkSize).ceil().clamp(1, 100);
+    final chunks = <String>[];
+    for (int i = 0; i < total; i++) {
+      final start = i * chunkSize;
+      final end = (start + chunkSize).clamp(0, text.length);
+      chunks.add(text.substring(start, end));
+    }
+    return chunks;
+  }
+
   /// Splits a voice message into inline-safe encrypted envelopes so every
   /// frame stays under ntfy.sh's 4096-byte attachment threshold.
   static List<Map<String, dynamic>> buildVoiceEnvelopes(
@@ -272,27 +328,50 @@ class GroupHttpsRelayService {
       return [singleEnvelope];
     }
 
-    final audio = voice.audioBase64;
-    final total = (audio.length / _voiceChunkRawChars).ceil().clamp(1, 100);
-    final envelopes = <Map<String, dynamic>>[];
-    for (int i = 0; i < total; i++) {
-      final start = i * _voiceChunkRawChars;
-      final end = (start + _voiceChunkRawChars).clamp(0, audio.length);
-      envelopes.add({
+    final parts = _splitStringChunks(voice.audioBase64, _voiceChunkRawChars);
+    return List.generate(parts.length, (i) {
+      return {
         'k': 'ptt_c',
         'd': {
           'id': voice.id,
           'i': i,
-          'n': total,
+          'n': parts.length,
           's': voice.senderId,
           'sn': voice.senderName,
           'dur': voice.durationMs,
           't': voice.timestamp.millisecondsSinceEpoch,
-          'c': audio.substring(start, end),
+          'c': parts[i],
         },
-      });
+      };
+    });
+  }
+
+  /// Splits a planned route into inline-safe encrypted envelopes when its
+  /// polyline + stops exceed ntfy.sh's 4096-byte inline limit.
+  static List<Map<String, dynamic>> buildRouteEnvelopes(
+    GroupPlannedRoute route,
+    String roomCode,
+  ) {
+    final singleEnvelope = {'k': 'route', 'd': route.toJson()};
+    final singleCipher = GroupCryptoService.encryptJson(singleEnvelope, roomCode);
+    if (singleCipher.length <= maxInlineCipherChars) {
+      return [singleEnvelope];
     }
-    return envelopes;
+
+    final encoded = base64Encode(utf8.encode(jsonEncode(route.toJson())));
+    final parts = _splitStringChunks(encoded, _voiceChunkRawChars);
+    final id = route.id.isNotEmpty ? route.id : 'route_${route.updatedAt.millisecondsSinceEpoch}';
+    return List.generate(parts.length, (i) {
+      return {
+        'k': 'route_c',
+        'd': {
+          'id': id,
+          'i': i,
+          'n': parts.length,
+          'c': parts[i],
+        },
+      };
+    });
   }
 
   Future<bool> _postCipher(String cipher) async {
@@ -344,9 +423,8 @@ class GroupHttpsRelayService {
     _publishEnvelope('alert', alert.toJson());
   }
 
-  Future<void> publishVoiceMessage(GroupVoiceMessage voice) async {
+  Future<void> _publishEnvelopes(List<Map<String, dynamic>> envelopes) async {
     if (_hashedTopic.isEmpty || _httpClient == null) return;
-    final envelopes = buildVoiceEnvelopes(voice, _roomCode);
     for (int i = 0; i < envelopes.length; i++) {
       final cipher = GroupCryptoService.encryptJson(envelopes[i], _roomCode);
       final ok = await _postCipher(cipher);
@@ -357,8 +435,12 @@ class GroupHttpsRelayService {
     }
   }
 
-  void publishPlannedRoute(GroupPlannedRoute route) {
-    _publishEnvelope('route', route.toJson());
+  Future<void> publishVoiceMessage(GroupVoiceMessage voice) async {
+    await _publishEnvelopes(buildVoiceEnvelopes(voice, _roomCode));
+  }
+
+  Future<void> publishPlannedRoute(GroupPlannedRoute route) async {
+    await _publishEnvelopes(buildRouteEnvelopes(route, _roomCode));
   }
 
   Future<void> disconnect() async {
@@ -366,6 +448,7 @@ class GroupHttpsRelayService {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _voiceChunkBuffers.clear();
+    _routeChunkBuffers.clear();
     await _wsSub?.cancel();
     _wsSub = null;
     try {
@@ -408,6 +491,17 @@ class _VoiceChunkBuffer {
     required this.senderName,
     required this.durationMs,
     required this.timestampMs,
+    required this.totalChunks,
+    required this.createdAt,
+  });
+}
+
+class _RouteChunkBuffer {
+  final int totalChunks;
+  final DateTime createdAt;
+  final Map<int, String> chunks = {};
+
+  _RouteChunkBuffer({
     required this.totalChunks,
     required this.createdAt,
   });

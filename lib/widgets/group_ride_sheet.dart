@@ -775,10 +775,71 @@ class _GroupRideSheetState extends State<GroupRideSheet> {
               title: 'Bộ đàm 1-chạm rảnh tay',
               description:
                   'Chạm 1 lần nút Nói trên bản đồ để bắt đầu nói. Sau khi bạn dứt câu ~1.6 giây, bộ đàm sẽ tự ngắt và gửi ngay cho cả đoàn.',
-              tips: ['Khi bật "Tự phát bộ đàm", tin nhắn thoại mới sẽ tự phát qua loa ngoài hoặc tai nghe Bluetooth.'],
+              tips: ['Khi bật "Tự phát bộ đàm", tin nhắn thoại mới sẽ tự phát qua loa ngoài hoặc tai nghe Bluetooth ngay cả khi tắt màn hình hoặc thoát giao diện chính.'],
             ),
           ],
         ),
+
+        // Floating Bubble Overlay toggle (Zalo/Messenger style over other apps)
+        Row(
+          children: [
+            Expanded(
+              child: SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                secondary: Icon(
+                  Icons.bubble_chart_rounded,
+                  color: group.bubbleEnabled ? AppTheme.primary : Colors.grey,
+                ),
+                title: const Text('Bong bóng nổi trên app khác', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                value: group.bubbleEnabled,
+                onChanged: (val) async {
+                  await group.setBubbleEnabled(val);
+                  if (val && !group.hasOverlayPermission) {
+                    await group.requestOverlayPermission();
+                  }
+                },
+              ),
+            ),
+            const InfoHelpButton(
+              title: 'Bong bóng nổi kiểu Zalo / Messenger',
+              description:
+                  'Hiển thị bong bóng tròn nổi trên các ứng dụng khác (như Google Maps) để bạn không cần quay lại app.',
+              tips: [
+                'Khi đội viên bấm SOS, Đổ xăng, Nghỉ chân hoặc Đợi đoàn, thông báo sẽ bật nổi cạnh bong bóng.',
+                'Chạm vào bong bóng để xem lịch sử cảnh báo, gửi cảnh báo nhanh hoặc bấm bộ đàm 1 chạm.',
+              ],
+            ),
+          ],
+        ),
+        if (group.bubbleEnabled && !group.hasOverlayPermission)
+          Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: Colors.amber.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.amber.withValues(alpha: 0.5)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.layers_rounded, color: Colors.amber, size: 18),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'Chưa cấp quyền vẽ trên ứng dụng khác.',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () async {
+                    await group.requestOverlayPermission();
+                  },
+                  child: const Text('Cấp quyền'),
+                ),
+              ],
+            ),
+          ),
 
         if (group.recentVoices.isNotEmpty) ...[
           const SizedBox(height: 6),

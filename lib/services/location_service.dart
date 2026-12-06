@@ -110,7 +110,7 @@ class LocationService {
       foregroundNotificationConfig: const ForegroundNotificationConfig(
         notificationTitle: 'Bản Đồ Hành Trình • Đang canh gác ngầm',
         notificationText: 'Tự động ghi hành trình khi bạn di chuyển tốc độ cao',
-        enableWakeLock: false,
+        enableWakeLock: true,
       ),
     );
     return Geolocator.getPositionStream(locationSettings: locationSettings);

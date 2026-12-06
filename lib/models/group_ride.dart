@@ -36,6 +36,19 @@ extension GroupAlertTypeInfo on GroupAlertType {
     }
   }
 
+  String get emoji {
+    switch (this) {
+      case GroupAlertType.sos:
+        return '🆘';
+      case GroupAlertType.fuel:
+        return '⛽';
+      case GroupAlertType.rest:
+        return '☕';
+      case GroupAlertType.wait:
+        return '⏳';
+    }
+  }
+
   IconData get icon {
     switch (this) {
       case GroupAlertType.sos:

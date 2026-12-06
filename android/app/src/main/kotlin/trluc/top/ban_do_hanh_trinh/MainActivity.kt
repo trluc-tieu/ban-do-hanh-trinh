@@ -143,9 +143,101 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     }
 
+                    "playAlertTone" -> {
+                        val urgent = call.argument<Boolean>("urgent") ?: false
+                        GroupAudioHelper.playAlertTone(applicationContext, urgent)
+                        result.success(true)
+                    }
+
                     else -> result.notImplemented()
                 }
             }
+
+        val overlayChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "trluc.top/group_overlay")
+        ConvoyOverlayService.onActionCallback = { action, arg ->
+            runOnUiThread {
+                overlayChannel.invokeMethod(
+                    "onOverlayAction",
+                    mapOf("action" to action, "arg" to arg)
+                )
+            }
+        }
+        overlayChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "moveToBackground" -> {
+                    moveTaskToBack(true)
+                    result.success(true)
+                }
+
+                "hasOverlayPermission" -> {
+                    val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        Settings.canDrawOverlays(applicationContext)
+                    } else {
+                        true
+                    }
+                    result.success(granted)
+                }
+
+                "requestOverlayPermission" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        ).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                    }
+                    result.success(true)
+                }
+
+                "startOverlayService" -> {
+                    val room = call.argument<String>("roomCode") ?: ""
+                    val showBubble = call.argument<Boolean>("showBubble") ?: true
+                    val pttRecording = call.argument<Boolean>("pttRecording") ?: false
+                    @Suppress("UNCHECKED_CAST")
+                    val alerts = call.argument<List<Map<String, String>>>("alerts") ?: emptyList()
+                    ConvoyOverlayService.updateState(room, showBubble, pttRecording, alerts)
+                    val svcIntent = Intent(applicationContext, ConvoyOverlayService::class.java).apply {
+                        action = ConvoyOverlayService.ACTION_START
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(svcIntent)
+                    } else {
+                        startService(svcIntent)
+                    }
+                    result.success(true)
+                }
+
+                "updateOverlayState" -> {
+                    val room = call.argument<String>("roomCode") ?: ""
+                    val showBubble = call.argument<Boolean>("showBubble") ?: true
+                    val pttRecording = call.argument<Boolean>("pttRecording") ?: false
+                    @Suppress("UNCHECKED_CAST")
+                    val alerts = call.argument<List<Map<String, String>>>("alerts") ?: emptyList()
+                    ConvoyOverlayService.updateState(room, showBubble, pttRecording, alerts)
+                    result.success(true)
+                }
+
+                "showHeadsUp" -> {
+                    val title = call.argument<String>("title") ?: "Thông báo đoàn"
+                    val body = call.argument<String>("body") ?: ""
+                    val urgent = call.argument<Boolean>("urgent") ?: false
+                    ConvoyOverlayService.showHeadsUpNotification(title, body, urgent)
+                    result.success(true)
+                }
+
+                "stopOverlayService" -> {
+                    val svcIntent = Intent(applicationContext, ConvoyOverlayService::class.java).apply {
+                        action = ConvoyOverlayService.ACTION_STOP
+                    }
+                    stopService(svcIntent)
+                    result.success(true)
+                }
+
+                else -> result.notImplemented()
+            }
+        }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "trluc.top/app_updater")
             .setMethodCallHandler { call, result ->
