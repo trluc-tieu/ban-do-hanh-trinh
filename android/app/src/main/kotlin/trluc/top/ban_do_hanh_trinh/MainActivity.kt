@@ -145,7 +145,8 @@ class MainActivity : FlutterActivity() {
 
                     "playAlertTone" -> {
                         val urgent = call.argument<Boolean>("urgent") ?: false
-                        GroupAudioHelper.playAlertTone(applicationContext, urgent)
+                        val speechText = call.argument<String>("speechText")
+                        GroupAudioHelper.playAlertTone(applicationContext, urgent, speechText)
                         result.success(true)
                     }
 

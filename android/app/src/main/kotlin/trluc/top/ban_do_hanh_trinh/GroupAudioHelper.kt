@@ -12,8 +12,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 
 object GroupAudioHelper {
     private var recorder: MediaRecorder? = null
@@ -24,6 +27,10 @@ object GroupAudioHelper {
     private var player: MediaPlayer? = null
     private var focusRequest: AudioFocusRequest? = null
     private var audioManagerRef: AudioManager? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady: Boolean = false
+    private var pendingSpeech: String? = null
+    private var appContextRef: Context? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private var vadRunnable: Runnable? = null
@@ -205,28 +212,81 @@ object GroupAudioHelper {
         }
     }
 
-    fun playAlertTone(context: Context, urgent: Boolean) {
+    fun playAlertTone(context: Context, urgent: Boolean, speechText: String? = null) {
+        val appCtx = context.applicationContext
+        appContextRef = appCtx
         Thread {
             try {
-                requestTransientAudioFocus(context)
+                requestTransientAudioFocus(appCtx)
                 val tone = ToneGenerator(AudioManager.STREAM_MUSIC, if (urgent) 95 else 82)
                 if (urgent) {
-                    tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 260)
-                    Thread.sleep(320)
-                    tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 260)
-                    Thread.sleep(320)
+                    tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 220)
+                    Thread.sleep(270)
                 } else {
-                    tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 220)
-                    Thread.sleep(260)
+                    tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 180)
+                    Thread.sleep(220)
                 }
                 tone.release()
             } catch (_: Exception) {
             } finally {
-                if (player == null) {
+                val cleanSpeech = speechText?.trim()
+                if (!cleanSpeech.isNullOrEmpty()) {
+                    handler.post { speakAlertText(appCtx, cleanSpeech) }
+                } else if (player == null) {
                     abandonTransientAudioFocus()
                 }
             }
         }.start()
+    }
+
+    private fun speakAlertText(context: Context, text: String) {
+        val existing = tts
+        if (existing == null) {
+            pendingSpeech = text
+            ttsReady = false
+            tts = TextToSpeech(context.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    val engine = tts ?: return@TextToSpeech
+                    val viRes = engine.setLanguage(Locale("vi", "VN"))
+                    if (viRes == TextToSpeech.LANG_MISSING_DATA || viRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        engine.setLanguage(Locale.getDefault())
+                    }
+                    engine.setSpeechRate(1.02f)
+                    engine.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {}
+                        override fun onDone(utteranceId: String?) {
+                            if (player == null) abandonTransientAudioFocus()
+                        }
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            if (player == null) abandonTransientAudioFocus()
+                        }
+                    })
+                    ttsReady = true
+                    val queued = pendingSpeech
+                    pendingSpeech = null
+                    if (!queued.isNullOrEmpty()) {
+                        requestTransientAudioFocus(context)
+                        engine.speak(queued, TextToSpeech.QUEUE_ADD, null, "alert_${System.currentTimeMillis()}")
+                    }
+                }
+            }
+            return
+        }
+
+        if (!ttsReady) {
+            pendingSpeech = text
+            return
+        }
+
+        requestTransientAudioFocus(context)
+        existing.speak(text, TextToSpeech.QUEUE_ADD, null, "alert_${System.currentTimeMillis()}")
     }
 
     private fun requestTransientAudioFocus(context: Context) {

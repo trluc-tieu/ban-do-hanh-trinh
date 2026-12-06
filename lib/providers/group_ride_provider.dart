@@ -353,6 +353,23 @@ class GroupRideProvider with ChangeNotifier {
     }
   }
 
+  static String buildAlertSpeechText(GroupAlert alert) {
+    final name = alert.senderName.trim().isEmpty ? 'Thành viên' : alert.senderName.trim();
+    final extra = (alert.note != null && alert.note!.trim().isNotEmpty)
+        ? ' ${alert.note!.trim()}.'
+        : '';
+    switch (alert.type) {
+      case GroupAlertType.sos:
+        return 'Cảnh báo khẩn cấp! Thành viên $name vừa phát cảnh báo S Ô S.$extra';
+      case GroupAlertType.fuel:
+        return 'Thành viên $name vừa gửi yêu cầu đổ xăng.$extra';
+      case GroupAlertType.rest:
+        return 'Thành viên $name vừa gửi yêu cầu dừng nghỉ.$extra';
+      case GroupAlertType.wait:
+        return 'Thành viên $name đang báo đợi đoàn.$extra';
+    }
+  }
+
   void _onAlertEvent(GroupAlert alert) {
     if (!_isInGroup) return;
     if (_recentAlerts.any((a) => a.id == alert.id)) return;
@@ -367,7 +384,10 @@ class GroupRideProvider with ChangeNotifier {
       _activeAlertBanner = alert;
       _triggerUrgentFeedback(urgent: alert.type.isUrgent);
       _audioChannel
-          .invokeMethod('playAlertTone', {'urgent': alert.type.isUrgent})
+          .invokeMethod('playAlertTone', {
+            'urgent': alert.type.isUrgent,
+            'speechText': buildAlertSpeechText(alert),
+          })
           .catchError((_) {});
       _showOverlayHeadsUp(
         '${alert.type.emoji} ${alert.senderName}',
