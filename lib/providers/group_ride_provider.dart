@@ -148,7 +148,18 @@ class GroupRideProvider with ChangeNotifier {
           sendAlert(type);
         } else if (action == 'togglePtt') {
           await togglePushToTalk();
+        } else if (action == 'hideBubble') {
+          await setBubbleEnabled(false);
         }
+      }
+    } else if (call.method == 'onOverlayPermissionChanged') {
+      final granted = call.arguments == true;
+      if (_hasOverlayPermission != granted) {
+        _hasOverlayPermission = granted;
+        if (_isInGroup) {
+          _syncOverlayState();
+        }
+        notifyListeners();
       }
     }
     return null;

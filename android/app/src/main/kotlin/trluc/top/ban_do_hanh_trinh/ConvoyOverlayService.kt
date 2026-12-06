@@ -49,8 +49,11 @@ class ConvoyOverlayService : Service() {
         var onActionCallback: ((String, String?) -> Unit)? = null
         private var instance: ConvoyOverlayService? = null
 
+        var isRunning: Boolean = false
+            private set
         private var roomCode: String = ""
         private var bubbleVisible: Boolean = true
+        private var appInForeground: Boolean = true
         private var unreadCount: Int = 0
         private var isPttRecording: Boolean = false
         private var alertHistory: List<Map<String, String>> = emptyList()
@@ -68,9 +71,27 @@ class ConvoyOverlayService : Service() {
             instance?.refreshUiOnMain()
         }
 
+        fun setAppInForeground(inForeground: Boolean) {
+            appInForeground = inForeground
+            if (inForeground) {
+                unreadCount = 0
+            }
+            instance?.refreshUiOnMain()
+        }
+
         fun showHeadsUpNotification(title: String, body: String, urgent: Boolean) {
             unreadCount += 1
             instance?.showToastPopupOnMain(title, body, urgent)
+        }
+
+        fun forceStop(context: Context) {
+            bubbleVisible = false
+            unreadCount = 0
+            isRunning = false
+            instance?.stopNow()
+            try {
+                context.stopService(Intent(context, ConvoyOverlayService::class.java))
+            } catch (_: Exception) {}
         }
     }
 
@@ -96,6 +117,7 @@ class ConvoyOverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        isRunning = true
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         acquireWakeLock()
         startForegroundCompat()
@@ -103,22 +125,45 @@ class ConvoyOverlayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopSelf()
+            stopNow()
             return START_NOT_STICKY
         }
+        isRunning = true
         startForegroundCompat()
         refreshUiOnMain()
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        stopNow()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
         super.onDestroy()
+        isRunning = false
         if (instance == this) instance = null
         hideToastRunnable?.let { mainHandler.removeCallbacks(it) }
         removeAllOverlayViews()
         releaseWakeLock()
+    }
+
+    private fun stopNow() {
+        isRunning = false
+        mainHandler.post {
+            hideToastRunnable?.let { mainHandler.removeCallbacks(it) }
+            removeAllOverlayViews()
+            releaseWakeLock()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            stopSelf()
+        }
     }
 
     private fun acquireWakeLock() {
@@ -213,8 +258,12 @@ class ConvoyOverlayService : Service() {
 
     private fun refreshUiOnMain() {
         mainHandler.post {
+            if (!isRunning) {
+                removeAllOverlayViews()
+                return@post
+            }
             startForegroundCompat()
-            if (!bubbleVisible || !canDrawOverlay()) {
+            if (appInForeground || !bubbleVisible || !canDrawOverlay()) {
                 removeAllOverlayViews()
                 return@post
             }
@@ -230,7 +279,7 @@ class ConvoyOverlayService : Service() {
     private fun showToastPopupOnMain(title: String, body: String, urgent: Boolean) {
         mainHandler.post {
             refreshUiOnMain()
-            if (!bubbleVisible || !canDrawOverlay() || isPanelOpen) return@post
+            if (appInForeground || !bubbleVisible || !canDrawOverlay() || isPanelOpen) return@post
 
             removeToastView()
             val container = LinearLayout(this).apply {
@@ -314,20 +363,22 @@ class ConvoyOverlayService : Service() {
 
         val badge = TextView(this).apply {
             setTextColor(Color.WHITE)
-            textSize = 10.5f
+            textSize = 11f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             visibility = View.GONE
+            elevation = dp(10).toFloat()
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#EF4444"))
                 setStroke(dp(1), Color.WHITE)
             }
         }
-        val badgeParams = FrameLayout.LayoutParams(dp(20), dp(20)).apply {
+        val badgeParams = FrameLayout.LayoutParams(dp(22), dp(22)).apply {
             gravity = Gravity.TOP or Gravity.END
         }
         root.addView(badge, badgeParams)
+        badge.bringToFront()
         badgeView = badge
 
         val params = WindowManager.LayoutParams(
@@ -468,6 +519,28 @@ class ConvoyOverlayService : Service() {
                 startActivity(launch)
             }
         }
+        val hideBtn = TextView(this).apply {
+            text = "Ẩn"
+            setTextColor(Color.parseColor("#FCA5A5"))
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(9), dp(5), dp(9), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6)
+            }
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(Color.parseColor("#3F1D24"))
+            }
+            setOnClickListener {
+                bubbleVisible = false
+                removeAllOverlayViews()
+                onActionCallback?.invoke("hideBubble", null)
+            }
+        }
         val closeBtn = TextView(this).apply {
             text = "  ✕"
             setTextColor(Color.parseColor("#94A3B8"))
@@ -476,6 +549,7 @@ class ConvoyOverlayService : Service() {
             setOnClickListener { closePanel() }
         }
         header.addView(title)
+        header.addView(hideBtn)
         header.addView(openAppBtn)
         header.addView(closeBtn)
         card.addView(header)

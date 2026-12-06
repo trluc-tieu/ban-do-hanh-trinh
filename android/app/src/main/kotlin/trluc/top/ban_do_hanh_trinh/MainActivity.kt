@@ -9,6 +9,8 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.Surface
 import android.view.WindowManager
@@ -22,6 +24,7 @@ import java.io.File
 class MainActivity : FlutterActivity() {
     private var compassHandler: CompassStreamHandler? = null
     private var pendingApkPath: String? = null
+    private var overlayChannelRef: MethodChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -155,6 +158,7 @@ class MainActivity : FlutterActivity() {
             }
 
         val overlayChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "trluc.top/group_overlay")
+        overlayChannelRef = overlayChannel
         ConvoyOverlayService.onActionCallback = { action, arg ->
             runOnUiThread {
                 overlayChannel.invokeMethod(
@@ -229,10 +233,7 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "stopOverlayService" -> {
-                    val svcIntent = Intent(applicationContext, ConvoyOverlayService::class.java).apply {
-                        action = ConvoyOverlayService.ACTION_STOP
-                    }
-                    stopService(svcIntent)
+                    ConvoyOverlayService.forceStop(applicationContext)
                     result.success(true)
                 }
 
@@ -341,6 +342,12 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        ConvoyOverlayService.setAppInForeground(true)
+        syncOverlayPermissionToFlutter()
+        Handler(Looper.getMainLooper()).postDelayed({
+            syncOverlayPermissionToFlutter()
+        }, 350)
+
         val path = pendingApkPath
         if (path != null &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -357,6 +364,22 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            ConvoyOverlayService.setAppInForeground(false)
+        }
+    }
+
+    private fun syncOverlayPermissionToFlutter() {
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Settings.canDrawOverlays(applicationContext)
+        } else {
+            true
+        }
+        overlayChannelRef?.invokeMethod("onOverlayPermissionChanged", granted)
+    }
+
     private fun launchPackageInstaller(apkFile: File) {
         val authority = "$packageName.apkinstaller.fileprovider"
         val apkUri = FileProvider.getUriForFile(this, authority, apkFile)
@@ -370,6 +393,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         compassHandler?.stop()
+        if (isFinishing) {
+            ConvoyOverlayService.forceStop(applicationContext)
+        }
         super.onDestroy()
     }
 }
