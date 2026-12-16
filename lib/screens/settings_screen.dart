@@ -11,6 +11,7 @@ import '../providers/trip_provider.dart';
 import '../services/app_update_service.dart';
 import '../services/external_map_service.dart';
 import '../widgets/app_update_dialog.dart';
+import '../widgets/background_tracking_permissions_panel.dart';
 import '../services/goong_service.dart';
 import '../services/offline_map_service.dart';
 import '../services/openmap_service.dart';
@@ -155,10 +156,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
     }
 
-    hostCtrl.dispose();
-    portCtrl.dispose();
-    userCtrl.dispose();
-    passCtrl.dispose();
+    _disposeControllersLater([hostCtrl, portCtrl, userCtrl, passCtrl]);
+  }
+
+  /// `showDialog` completes as soon as the route is popped, while the dialog is
+  /// still animating out and its TextFields still reference the controllers.
+  /// Dispose them only after the exit transition has finished.
+  void _disposeControllersLater(List<TextEditingController> controllers) {
+    Future<void>.delayed(const Duration(milliseconds: 600), () {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        for (final c in controllers) {
+          c.dispose();
+        }
+      });
+    });
   }
 
   Future<void> _editGithubToken() async {
@@ -193,8 +204,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ],
       ),
     );
-    if (saved == true) await settings.setGithubUpdateToken(controller.text.trim());
-    controller.dispose();
+    final token = controller.text.trim();
+    _disposeControllersLater([controller]);
+    if (saved == true) await settings.setGithubUpdateToken(token);
   }
 
   @override
@@ -272,11 +284,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
 
     setState(() => _isTestingOpenMap = true);
-    OpenMapService().setDomain(_selectedOpenMapDomain);
-    OpenMapService().setCustomTileUrl(_openmapTileUrlController.text.trim());
+    // The test uses the (possibly unsaved) values typed on screen. OpenMapService
+    // is a global singleton, so restore the saved config afterwards: an unsaved
+    // test must not silently change the live map/geocoding configuration.
+    final service = OpenMapService();
+    final prevDomain = service.domain;
+    final prevCustomTileUrl = service.customTileUrl;
+    service.setDomain(_selectedOpenMapDomain);
+    service.setCustomTileUrl(_openmapTileUrlController.text.trim());
 
-    final styleResult = await OpenMapService().testStyleConnection(customKey: testKey);
-    final addr = await OpenMapService().reverseGeocode(21.03431, 105.78823, customKey: testKey);
+    late final ({bool ok, String message}) styleResult;
+    String? addr;
+    try {
+      styleResult = await service.testStyleConnection(customKey: testKey);
+      addr = await service.reverseGeocode(21.03431, 105.78823, customKey: testKey);
+    } catch (e) {
+      styleResult = (ok: false, message: 'Lỗi kết nối: $e');
+    } finally {
+      service.domain = prevDomain;
+      service.customTileUrl = prevCustomTileUrl;
+    }
     if (!mounted) return;
     setState(() => _isTestingOpenMap = false);
 
@@ -963,6 +990,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   'Khi di chuyển phạm vi lớn với tốc độ cao liên tục (>= 8 giây và rời khỏi điểm neo đủ xa), ứng dụng sẽ tự động mở hành trình mới.',
               tips: [
                 'Bộ lọc chống nhiễu giúp không nhận nhầm khi đứng yên trong nhà hoặc đi bộ quanh một chỗ.',
+                'Cần cấp đủ quyền: Vị trí "Cho phép mọi lúc", Thông báo và Pin "Không hạn chế" (xem danh sách bên dưới công tắc).',
+                'Sau khi bạn bấm Dừng thủ công, ứng dụng sẽ chờ bạn đỗ xe một lúc rồi mới canh gác tự ghi lại.',
               ],
             ),
           ),
@@ -976,9 +1005,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     title: const Text('Tự động tạo hành trình khi chạy ngầm', style: TextStyle(fontSize: 14)),
                     value: settings.backgroundAutoTrack,
                     activeColor: AppTheme.primary,
-                    onChanged: (val) => settings.setBackgroundAutoTrack(val),
+                    onChanged: (val) async {
+                      await settings.setBackgroundAutoTrack(val);
+                      // Walk the user through every permission Android needs to
+                      // keep monitoring with the screen off.
+                      if (val && context.mounted) {
+                        await BackgroundTrackingPermissionsPanel.runSetupWizard(context);
+                      }
+                    },
                   ),
                   if (settings.backgroundAutoTrack) ...[
+                    const Divider(height: 1),
+                    const BackgroundTrackingPermissionsPanel(),
                     const Divider(height: 1),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
@@ -1510,7 +1548,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   void _handleRestoreBackup(BuildContext context) async {
     final tripProvider = Provider.of<TripProvider>(context, listen: false);
-    final files = await ExternalMapService().getExistingBackupFiles();
+    // Read size/date up front and skip files that vanished meanwhile, so the
+    // list builder never throws (lengthSync/lastModifiedSync on a missing file).
+    final files = <({File file, int bytes, DateTime modified})>[];
+    try {
+      final found = await ExternalMapService().getExistingBackupFiles();
+      for (final f in found) {
+        try {
+          final stat = await f.stat();
+          if (stat.type == FileSystemEntityType.notFound) continue;
+          files.add((file: f, bytes: stat.size, modified: stat.modified));
+        } catch (_) {}
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Không thể đọc danh sách file sao lưu: $e'), backgroundColor: Colors.red),
+        );
+      }
+      return;
+    }
 
     if (!context.mounted) return;
 
@@ -1574,10 +1631,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     shrinkWrap: true,
                     itemCount: files.length,
                     itemBuilder: (_, index) {
-                      final f = files[index];
+                      final entry = files[index];
+                      final f = entry.file;
                       final name = f.uri.pathSegments.last;
-                      final sizeKb = (f.lengthSync() / 1024).toStringAsFixed(1);
-                      final modified = DateFormat('dd/MM/yyyy HH:mm').format(f.lastModifiedSync());
+                      final sizeKb = (entry.bytes / 1024).toStringAsFixed(1);
+                      final modified = DateFormat('dd/MM/yyyy HH:mm').format(entry.modified);
 
                       return Card(
                         margin: const EdgeInsets.only(bottom: 8),

@@ -14,7 +14,17 @@ import '../services/database_service.dart';
 import '../services/exploration_calculator.dart';
 import '../services/goong_service.dart';
 import '../services/location_service.dart';
+import 'map_settings_provider.dart';
 
+/// Coordinates live journey recording and background auto-start monitoring.
+///
+/// GPS architecture: ONE foreground-service backed position subscription
+/// ([_positionSubscription]) is shared by background monitoring and recording.
+/// Each fix is routed by state (starting / recording / paused / monitoring).
+/// The subscription is never torn down when switching between monitoring and
+/// recording: stopping it stops geolocator's foreground service, and Android
+/// 12+ refuses to start a foreground service again while the app is in the
+/// background (screen off), which is exactly when auto-start/stop happen.
 class TrackingProvider with ChangeNotifier {
   final DatabaseService _dbService = DatabaseService();
   final LocationService _locationService = LocationService();
@@ -23,6 +33,7 @@ class TrackingProvider with ChangeNotifier {
   bool _isStarting = false;
   bool _isRecording = false;
   bool _isPaused = false;
+  bool _isStopping = false;
   bool _isAutoStopping = false;
   Trip? _currentTrip;
   final List<TrackPoint> _currentPoints = [];
@@ -37,18 +48,30 @@ class TrackingProvider with ChangeNotifier {
   LiveExplorationTracker? _liveExplorer;
 
   Timer? _timer;
+
+  // Single shared, service-backed GPS subscription (monitoring + recording).
   StreamSubscription<Position>? _positionSubscription;
-  StreamSubscription<Position>? _idleSubscription;
-  StreamSubscription<Position>? _backgroundMonitorSubscription;
+  Future<bool>? _gpsStreamOpening;
+  DateTime? _lastFixTime; // wall-clock time the last fix was received
+  final List<Position> _fixesDuringStart = [];
 
   // Background auto-start monitoring state
   bool _backgroundMonitoringEnabled = false;
-  bool _isBackgroundMonitoringActive = false;
+  bool _configuredByUi = false;
   final AutoTripDetector _autoTripDetector = AutoTripDetector();
+  DateTime? _lastMonitorSampleTime;
   int _recordingDistanceFilter = 5;
   Map<String, List<TrackPoint>> _cachedPriorRoutes = {};
   String? lastAutoStartedMessage;
   VoidCallback? onTripCompletedCallback;
+
+  // After a MANUAL stop the user may still be in the vehicle: do not instantly
+  // auto-start a new trip. Suppression ends once the user stayed within ~60m
+  // for 90s (parked) or after 20 minutes.
+  bool _suppressAutoStart = false;
+  Position? _suppressAnchor;
+  DateTime? _suppressAnchorTime;
+  DateTime? _suppressUntilMax;
 
   // Movement direction (GPS course over ground, degrees from north)
   double? _courseHeading;
@@ -64,6 +87,11 @@ class TrackingProvider with ChangeNotifier {
   /// Label stored as trip start/end address when it begins/ends near home.
   static const String homeAddressLabel = 'Nhà';
 
+  /// A cached/last-known position older than this (or less accurate than
+  /// [_maxStartAccuracyMeters]) is not used as the first track point.
+  static const Duration _maxStartFixAge = Duration(minutes: 2);
+  static const double _maxStartAccuracyMeters = 50.0;
+
   // Auto-detect stay/stop point variables
   DateTime? _stayCandidateStartTime;
   DateTime? _lastSignificantMovementTime;
@@ -75,13 +103,22 @@ class TrackingProvider with ChangeNotifier {
   bool autoStopWhenStationary = true;
   int autoStopMinutes = 15;
   String? lastAutoStoppedMessage;
+  bool _isVerifyingStop = false;
+  DateTime? _nextStopVerifyAt;
 
   // Getters
   bool get isStarting => _isStarting;
   bool get isRecording => _isRecording;
   bool get isPaused => _isPaused;
+
+  /// True while a stop is being finalized (end address lookup, DB write).
+  bool get isStopping => _isStopping;
   bool get backgroundMonitoringEnabled => _backgroundMonitoringEnabled;
-  bool get isBackgroundMonitoringActive => _isBackgroundMonitoringActive;
+  bool get isBackgroundMonitoringActive =>
+      _backgroundMonitoringEnabled &&
+      _positionSubscription != null &&
+      !_isRecording &&
+      !_isStarting;
   double get autoTrackMinSpeedKmh => _autoTripDetector.minSpeedKmh;
   int get autoTrackMinRangeMeters => _autoTripDetector.minRangeMeters;
   Trip? get currentTrip => _currentTrip;
@@ -106,11 +143,12 @@ class TrackingProvider with ChangeNotifier {
     if (_currentVehicleType == type) return;
     _currentVehicleType = type;
 
-    if (_isRecording && _currentTrip != null) {
-      _currentTrip!.recordVehicleSwitch(type);
+    final trip = _currentTrip;
+    if (_isRecording && trip != null) {
+      trip.recordVehicleSwitch(type);
       if (_currentPosition != null) {
         final switchPt = TrackPoint(
-          tripId: _currentTrip!.id,
+          tripId: trip.id,
           latitude: _currentPosition!.latitude,
           longitude: _currentPosition!.longitude,
           altitude: _currentPosition!.altitude,
@@ -120,10 +158,10 @@ class TrackingProvider with ChangeNotifier {
           vehicleType: type,
         );
         _currentPoints.add(switchPt);
-        _currentTrip!.pointCount = _currentPoints.length;
+        trip.pointCount = _currentPoints.length;
         await _dbService.insertTrackPoint(switchPt);
       }
-      await _dbService.updateTrip(_currentTrip!);
+      await _dbService.updateTrip(trip);
     }
     notifyListeners();
   }
@@ -197,6 +235,7 @@ class TrackingProvider with ChangeNotifier {
   TrackingProvider() {
     initInitialLocation();
     loadPendingStayPoints();
+    _restoreBackgroundMonitoring();
   }
 
   /// Load pending unconfirmed stay points from SQLite safely
@@ -207,6 +246,39 @@ class TrackingProvider with ChangeNotifier {
       _pendingStayPoints.addAll(list);
       notifyListeners();
     } catch (_) {}
+  }
+
+  /// Resume background monitoring as soon as the process starts (not only
+  /// after the settings UI has loaded and MainScreen pushed its config).
+  /// Never prompts: if permissions are missing, Settings walks the user
+  /// through them.
+  Future<void> _restoreBackgroundMonitoring() async {
+    try {
+      final prefs = await MapSettingsProvider.loadBackgroundTrackingPrefs();
+      if (!prefs.enabled || _configuredByUi) return;
+
+      autoStopWhenStationary = prefs.autoStop;
+      autoStopMinutes = prefs.autoStopMinutes;
+      _recordingDistanceFilter = prefs.distanceFilter;
+      if (!_isRecording) _currentVehicleType = prefs.vehicleType;
+      _autoTripDetector.updateThresholds(
+        minSpeedKmh: prefs.minSpeedKmh,
+        minRangeMeters: prefs.minRangeMeters,
+      );
+      setHomeConfig(lat: prefs.homeLat, lng: prefs.homeLng, radiusMeters: prefs.homeRadiusMeters);
+      try {
+        if (_pinnedPlaces.isEmpty) setPinnedPlaces(await _dbService.getAllPinnedPlaces());
+      } catch (_) {}
+      if (_configuredByUi) return;
+
+      if (!await _locationService.hasPermissionWithoutPrompt()) return;
+      if (_configuredByUi) return;
+      _backgroundMonitoringEnabled = true;
+      await _ensureGpsStream();
+      notifyListeners();
+    } catch (e) {
+      debugPrint('Restore background monitoring failed: $e');
+    }
   }
 
   /// On app launch: show last known spot instantly, then request permission,
@@ -223,6 +295,11 @@ class TrackingProvider with ChangeNotifier {
     try {
       final granted = await _locationService.requestLocationPermissionOnly();
       if (!granted) return;
+
+      // Permission may have just been granted: start the monitor if enabled.
+      if (_backgroundMonitoringEnabled) {
+        unawaited(_ensureGpsStream().then((_) => notifyListeners()));
+      }
 
       final current = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
@@ -262,15 +339,171 @@ class TrackingProvider with ChangeNotifier {
     }
   }
 
-  void _startIdleStream() {
-    // Intentionally kept off when idle to conserve battery; distance & tracking
-    // only run when a journey is actively recording (or background monitor is enabled).
-    _stopIdleStream();
+  // ---------------------------------------------------------------------------
+  // Shared GPS stream
+  // ---------------------------------------------------------------------------
+
+  bool get _needsGpsStream => _isRecording || _isStarting || _backgroundMonitoringEnabled;
+
+  /// Opens the shared service-backed GPS subscription if it is not open yet.
+  /// Concurrent callers share one in-flight attempt (no duplicate listeners).
+  Future<bool> _ensureGpsStream({bool allowPrompt = false}) {
+    if (_positionSubscription != null) return Future<bool>.value(true);
+    final pending = _gpsStreamOpening;
+    if (pending != null) return pending;
+    final opening = _openGpsStream(allowPrompt);
+    _gpsStreamOpening = opening;
+    opening.whenComplete(() {
+      if (identical(_gpsStreamOpening, opening)) _gpsStreamOpening = null;
+    });
+    return opening;
   }
 
-  void _stopIdleStream() {
-    _idleSubscription?.cancel();
-    _idleSubscription = null;
+  Future<bool> _openGpsStream(bool allowPrompt) async {
+    try {
+      var ok = await _locationService.hasPermissionWithoutPrompt();
+      if (!ok && allowPrompt) {
+        ok = await _locationService.handleLocationPermission();
+      }
+      if (!ok) return false;
+      if (_positionSubscription != null) return true;
+      if (!_needsGpsStream) return false;
+
+      _positionSubscription = _locationService
+          .getPositionStream(distanceFilter: _recordingDistanceFilter)
+          .listen(_onGpsFix, onError: _onGpsError);
+      return true;
+    } catch (e) {
+      debugPrint('Opening GPS stream failed: $e');
+      return false;
+    }
+  }
+
+  /// Cancels the shared GPS subscription only when neither recording nor
+  /// background monitoring needs it anymore.
+  void _releaseGpsStreamIfUnneeded() {
+    if (_needsGpsStream) return;
+    final sub = _positionSubscription;
+    _positionSubscription = null;
+    sub?.cancel();
+  }
+
+  void _onGpsError(Object error) {
+    debugPrint('GPS stream error: $error');
+    if (error is PermissionDeniedException) {
+      // The native stream never started; drop it so a later configure /
+      // permission grant opens a fresh one.
+      final sub = _positionSubscription;
+      _positionSubscription = null;
+      sub?.cancel();
+      _hasLiveFix = false;
+      notifyListeners();
+    }
+  }
+
+  /// Routes every fix of the shared stream by the current state.
+  void _onGpsFix(Position pos) {
+    _lastFixTime = DateTime.now();
+
+    if (_isStarting) {
+      // Trip row is being written: buffer and replay once recording starts.
+      _fixesDuringStart.add(pos);
+      _currentPosition = pos;
+      _hasLiveFix = true;
+      _updateCourse(pos);
+      return;
+    }
+
+    if (_isRecording) {
+      if (_isPaused) {
+        _currentPosition = pos;
+        _hasLiveFix = true;
+        _updateCourse(pos);
+        notifyListeners();
+        return;
+      }
+      _onNewPosition(pos);
+      return;
+    }
+
+    if (_backgroundMonitoringEnabled) {
+      _onMonitorFix(pos);
+    }
+  }
+
+  void _onMonitorFix(Position pos) {
+    _currentPosition = pos;
+    _hasLiveFix = true;
+    _updateCourse(pos);
+
+    if (_isStopping) {
+      notifyListeners();
+      return;
+    }
+
+    if (_suppressAutoStart && !_updateAutoStartSuppression(pos)) {
+      notifyListeners();
+      return;
+    }
+
+    // The shared stream runs at the recording rate (~2s); monitoring only
+    // needs a sample every couple of seconds.
+    final now = DateTime.now();
+    final last = _lastMonitorSampleTime;
+    if (last != null && now.difference(last).inMilliseconds < 1800) return;
+    _lastMonitorSampleTime = now;
+
+    final res = _autoTripDetector.evaluate(AutoTripSample.fromPosition(pos));
+    if (res.triggered) {
+      _autoStartFromSamples(res.departureSamples);
+    } else {
+      notifyListeners();
+    }
+  }
+
+  /// Returns true once auto-start suppression (after a manual stop) is lifted.
+  bool _updateAutoStartSuppression(Position pos) {
+    final now = DateTime.now();
+    final maxUntil = _suppressUntilMax;
+    final anchor = _suppressAnchor;
+    final anchorTime = _suppressAnchorTime;
+    if (maxUntil != null && now.isAfter(maxUntil)) {
+      _clearAutoStartSuppression();
+      return true;
+    }
+    if (anchor == null ||
+        anchorTime == null ||
+        LocationService.calculateDistance(
+              anchor.latitude,
+              anchor.longitude,
+              pos.latitude,
+              pos.longitude,
+            ) >
+            60.0) {
+      _suppressAnchor = pos;
+      _suppressAnchorTime = now;
+      return false;
+    }
+    if (now.difference(anchorTime).inSeconds >= 90) {
+      _clearAutoStartSuppression();
+      return true;
+    }
+    return false;
+  }
+
+  void _clearAutoStartSuppression() {
+    _suppressAutoStart = false;
+    _suppressAnchor = null;
+    _suppressAnchorTime = null;
+    _suppressUntilMax = null;
+    _autoTripDetector.reset();
+  }
+
+  void _startAutoStartSuppression() {
+    _suppressAutoStart = true;
+    _suppressAnchor = _currentPosition;
+    _suppressAnchorTime = DateTime.now();
+    _suppressUntilMax = DateTime.now().add(const Duration(minutes: 20));
   }
 
   /// Syncs background auto-tracking, home/pinned places, vehicle, and auto-stop settings.
@@ -288,6 +521,7 @@ class TrackingProvider with ChangeNotifier {
     List<PinnedPlace>? pinnedPlaces,
     Map<String, List<TrackPoint>>? priorRoutes,
   }) async {
+    _configuredByUi = true;
     autoStopWhenStationary = autoStop;
     autoStopMinutes = autoStopMins;
     _recordingDistanceFilter = distanceFilter;
@@ -309,69 +543,30 @@ class TrackingProvider with ChangeNotifier {
     final wasEnabled = _backgroundMonitoringEnabled;
     _backgroundMonitoringEnabled = enabled;
 
-    if (enabled && !_isRecording && !_isBackgroundMonitoringActive) {
-      await _startBackgroundMonitorStream();
-    } else if (!enabled && (wasEnabled || _isBackgroundMonitoringActive)) {
-      _stopBackgroundMonitorStream();
-      if (!_isRecording) {
-        _startIdleStream();
+    if (enabled) {
+      if (!wasEnabled) {
+        _autoTripDetector.reset();
+        _lastMonitorSampleTime = null;
       }
+      // Never prompts here (several configure calls fire at launch); the
+      // Settings screen asks for permissions when the user enables the switch.
+      await _ensureGpsStream();
+      notifyListeners();
+    } else if (wasEnabled) {
+      _autoTripDetector.reset();
+      _releaseGpsStreamIfUnneeded();
       notifyListeners();
     }
   }
 
-  Future<void> _startBackgroundMonitorStream() async {
-    if (_isRecording || !_backgroundMonitoringEnabled) return;
-    if (_backgroundMonitorSubscription != null) return;
-
-    final ok = await _locationService.hasPermissionWithoutPrompt();
-    if (!ok) {
-      final granted = await _locationService.requestBackgroundMonitorPermission();
-      if (!granted) {
-        _isBackgroundMonitoringActive = false;
-        notifyListeners();
-        return;
-      }
-    } else {
-      _locationService.requestNotificationPermissionAsync();
-    }
-
-    _stopIdleStream();
-    _autoTripDetector.reset();
-    if (_currentPosition != null) {
-      _autoTripDetector.evaluate(AutoTripSample.fromPosition(_currentPosition!));
-    }
-
-    _isBackgroundMonitoringActive = true;
-    _backgroundMonitorSubscription =
-        _locationService.getBackgroundMonitorStream().listen(
-      (pos) {
-        if (_isRecording || !_backgroundMonitoringEnabled) return;
-        _currentPosition = pos;
-        _hasLiveFix = true;
-        _updateCourse(pos);
-
-        final res = _autoTripDetector.evaluate(AutoTripSample.fromPosition(pos));
-        if (res.triggered) {
-          _autoStartFromSamples(res.departureSamples);
-        } else {
-          notifyListeners();
-        }
-      },
-      onError: (_) {
-        _isBackgroundMonitoringActive = false;
-        _backgroundMonitorSubscription = null;
-        notifyListeners();
-      },
-    );
+  /// Retries starting background monitoring, e.g. right after the user granted
+  /// location permission from the Settings screen. Never prompts.
+  /// Returns true when the shared GPS stream is running.
+  Future<bool> ensureBackgroundMonitoringRunning() async {
+    if (!_backgroundMonitoringEnabled) return false;
+    final ok = await _ensureGpsStream();
     notifyListeners();
-  }
-
-  void _stopBackgroundMonitorStream() {
-    _backgroundMonitorSubscription?.cancel();
-    _backgroundMonitorSubscription = null;
-    _isBackgroundMonitoringActive = false;
-    _autoTripDetector.reset();
+    return ok;
   }
 
   void _updateCourse(Position pos) {
@@ -381,27 +576,37 @@ class TrackingProvider with ChangeNotifier {
     }
   }
 
+  bool _isFreshFix(Position pos) {
+    final age = DateTime.now().difference(pos.timestamp);
+    final accuracyOk = pos.accuracy > 0 && pos.accuracy <= _maxStartAccuracyMeters;
+    return age.abs() <= _maxStartFixAge && accuracyOk;
+  }
+
   /// Resolve start address: matching pinned place ("Nhà", "Công ty", ...), otherwise reverse geocode.
   void _resolveStartAddressLatLng(double lat, double lng) {
-    if (_startAddressResolved || _currentTrip == null) return;
+    final trip = _currentTrip;
+    if (_startAddressResolved || trip == null) return;
     _startAddressResolved = true;
 
     final pinnedLabel = findMatchingPinnedPlaceLabel(lat, lng);
     if (pinnedLabel != null) {
-      _currentTrip!.startAddress = pinnedLabel;
-      _currentTrip!.title =
-          'Xuất phát từ $pinnedLabel • ${DateFormat('dd/MM/yyyy HH:mm').format(_currentTrip!.startTime)}';
-      _dbService.updateTrip(_currentTrip!);
+      trip.startAddress = pinnedLabel;
+      trip.title =
+          'Xuất phát từ $pinnedLabel • ${DateFormat('dd/MM/yyyy HH:mm').format(trip.startTime)}';
+      _dbService.updateTrip(trip).catchError((_) => 0);
       notifyListeners();
       return;
     }
 
     _goongService.reverseGeocode(lat, lng).then((addr) {
-      if (addr != null && _currentTrip != null) {
-        _currentTrip!.startAddress = addr;
-        _dbService.updateTrip(_currentTrip!);
-        notifyListeners();
-      }
+      // Apply only to the trip that requested it (a newer trip may exist now).
+      if (addr == null || addr.isEmpty) return;
+      if (trip.startAddress != null && trip.startAddress!.isNotEmpty) return;
+      trip.startAddress = addr;
+      _dbService.updateTrip(trip).catchError((_) => 0);
+      if (identical(_currentTrip, trip)) notifyListeners();
+    }).catchError((Object e) {
+      debugPrint('Start address lookup failed: $e');
     });
   }
 
@@ -409,62 +614,124 @@ class TrackingProvider with ChangeNotifier {
     _resolveStartAddressLatLng(pos.latitude, pos.longitude);
   }
 
-  /// Automatically starts a trip from buffered departure samples detected in background standby.
-  Future<void> _autoStartFromSamples(List<AutoTripSample> samples) async {
-    if (_isStarting || _isRecording || samples.isEmpty) return;
-    _isStarting = true;
+  void _resetRecordingCounters() {
+    _currentPoints.clear();
+    _currentWaypoints.clear();
+    _currentDistanceMeters = 0.0;
+    _currentNewDistanceMeters = 0.0;
+    _currentSpeedKmh = 0.0;
+    _maxSpeed = 0.0;
+    _elapsedSeconds = 0;
+    _isPaused = false;
+    _isAutoStopping = false;
+    _stayCandidateStartTime = null;
+    _lastSignificantMovementTime = DateTime.now();
+    _stayCandidatePosition = null;
+    _stayRecordedForCurrentStop = false;
+    _startAddressResolved = false;
+    _nextStopVerifyAt = null;
+    _isVerifyingStop = false;
+  }
 
+  /// Seeds the live "new km" tracker with prior history on a background
+  /// isolate, then swaps it in and replays the points recorded meanwhile.
+  Future<void> _seedExplorerInBackground(
+    String tripId,
+    Map<String, List<TrackPoint>>? priorRoutes,
+  ) async {
+    final placeholder = _liveExplorer;
     try {
-      _stopBackgroundMonitorStream();
-      _stopIdleStream();
-      lastAutoStoppedMessage = null;
-      lastAutoStartedMessage =
-          'Đã tự động ghi hành trình mới khi bạn di chuyển nhanh phạm vi lớn!';
+      var routes = priorRoutes ?? _cachedPriorRoutes;
+      if (routes.isEmpty) {
+        routes = await _dbService.getAllExploredRoutes();
+      }
+      if (routes.isEmpty) return;
+      final seeded = await LiveExplorationTracker.seededInBackground(routes, excludeTripId: tripId);
+      if (_currentTrip?.id != tripId || !identical(_liveExplorer, placeholder)) return;
+      for (final pt in _currentPoints) {
+        seeded.addPoint(pt.latitude, pt.longitude);
+      }
+      _liveExplorer = seeded;
+      _currentNewDistanceMeters = seeded.newMeters.clamp(0.0, _currentDistanceMeters);
+      _currentTrip?.newDistance = _currentNewDistanceMeters;
+      notifyListeners();
+    } catch (e) {
+      debugPrint('Seeding exploration history failed: $e');
+    }
+  }
 
-      final first = samples.first;
-      final tripId = const Uuid().v4();
-      final formattedDate = DateFormat('dd/MM/yyyy HH:mm').format(first.timestamp);
+  void _replayFixesDuringStart() {
+    if (_fixesDuringStart.isEmpty) return;
+    final fixes = List<Position>.from(_fixesDuringStart);
+    _fixesDuringStart.clear();
+    for (final f in fixes) {
+      if (_isRecording && !_isPaused) _onNewPosition(f);
+    }
+  }
 
-      _currentTrip = Trip(
-        id: tripId,
-        title: 'Khám phá $formattedDate',
-        startTime: first.timestamp,
-        totalDistance: 0.0,
-        durationSeconds: 0,
-        maxSpeed: 0.0,
-        avgSpeed: 0.0,
-        pointCount: 0,
-        isCompleted: false,
-        vehicleType: _currentVehicleType,
-        vehicleTypesUsed: [_currentVehicleType],
-      );
-
+  /// Cleans up after a failed start so the provider is not left half-recording
+  /// and background monitoring resumes.
+  void _abortFailedStart(Trip trip, Object error) {
+    debugPrint('Error starting trip: $error');
+    _timer?.cancel();
+    _timer = null;
+    if (identical(_currentTrip, trip)) {
+      _currentTrip = null;
       _currentPoints.clear();
       _currentWaypoints.clear();
+      _liveExplorer = null;
       _currentDistanceMeters = 0.0;
       _currentNewDistanceMeters = 0.0;
+      _elapsedSeconds = 0;
+    }
+    _isRecording = false;
+    _isStarting = false;
+    _isPaused = false;
+    _fixesDuringStart.clear();
+    _autoTripDetector.reset();
+    // Best effort: remove a partially written trip row.
+    _dbService.deleteTrip(trip.id).then((_) {}, onError: (_) {});
+    if (_backgroundMonitoringEnabled) {
+      unawaited(_ensureGpsStream());
+    } else {
+      _releaseGpsStreamIfUnneeded();
+    }
+    notifyListeners();
+  }
+
+  /// Automatically starts a trip from buffered departure samples detected in background standby.
+  Future<void> _autoStartFromSamples(List<AutoTripSample> samples) async {
+    if (_isStarting || _isRecording || _isStopping || samples.isEmpty) return;
+    _isStarting = true;
+    _fixesDuringStart.clear();
+
+    final first = samples.first;
+    final tripId = const Uuid().v4();
+    final formattedDate = DateFormat('dd/MM/yyyy HH:mm').format(first.timestamp);
+
+    final trip = Trip(
+      id: tripId,
+      title: 'Khám phá $formattedDate',
+      startTime: first.timestamp,
+      totalDistance: 0.0,
+      durationSeconds: 0,
+      maxSpeed: 0.0,
+      avgSpeed: 0.0,
+      pointCount: 0,
+      isCompleted: false,
+      vehicleType: _currentVehicleType,
+      vehicleTypesUsed: [_currentVehicleType],
+    );
+
+    try {
+      _currentTrip = trip;
+      _resetRecordingCounters();
       _currentSpeedKmh = samples.last.speedMps > 0 ? samples.last.speedMps * 3.6 : 0.0;
-      _maxSpeed = 0.0;
-      _elapsedSeconds = DateTime.now()
-          .difference(first.timestamp)
-          .inSeconds
-          .clamp(0, 3600);
-      _isRecording = true;
-      _isPaused = false;
-      _isAutoStopping = false;
-      _stayCandidateStartTime = null;
-      _lastSignificantMovementTime = DateTime.now();
-      _stayCandidatePosition = null;
-      _stayRecordedForCurrentStop = false;
-      _startAddressResolved = false;
+      _elapsedSeconds = DateTime.now().difference(first.timestamp).inSeconds.clamp(0, 3600);
 
+      // Unseeded tracker right away; prior history is seeded off the UI thread.
       final tracker = LiveExplorationTracker();
-      if (_cachedPriorRoutes.isNotEmpty) {
-        tracker.seedFromRoutes(_cachedPriorRoutes, excludeTripId: tripId);
-      }
       _liveExplorer = tracker;
-
-      await _dbService.insertTrip(_currentTrip!);
 
       // Backfill all departure samples so starting pin ("Nhà"/"Công ty") & initial leg are preserved
       final List<TrackPoint> batchPts = [];
@@ -500,59 +767,145 @@ class TrackingProvider with ChangeNotifier {
         _currentNewDistanceMeters = rawNew.clamp(0.0, _currentDistanceMeters);
       }
 
-      _currentTrip!.pointCount = _currentPoints.length;
-      _currentTrip!.totalDistance = _currentDistanceMeters;
-      _currentTrip!.newDistance = _currentNewDistanceMeters;
-      _currentTrip!.maxSpeed = _maxSpeed;
-      _currentTrip!.avgSpeed = avgSpeedKmh / 3.6;
+      trip.pointCount = _currentPoints.length;
+      trip.totalDistance = _currentDistanceMeters;
+      trip.newDistance = _currentNewDistanceMeters;
+      trip.maxSpeed = _maxSpeed;
+      trip.avgSpeed = avgSpeedKmh / 3.6;
 
+      await _dbService.insertTrip(trip);
       await _dbService.insertTrackPointsBatch(batchPts);
-      await _dbService.updateTrip(_currentTrip!);
-      _resolveStartAddressLatLng(first.latitude, first.longitude);
+      if (!identical(_currentTrip, trip)) {
+        throw StateError('Trip replaced while auto-starting');
+      }
+
+      lastAutoStoppedMessage = null;
+      lastAutoStartedMessage =
+          'Đã tự động ghi hành trình mới khi bạn di chuyển nhanh phạm vi lớn!';
+      _isRecording = true;
+      _isStarting = false;
+      _lastSignificantMovementTime = DateTime.now();
 
       _startRecordingTimer();
-
-      _positionSubscription?.cancel();
-      _positionSubscription = _locationService
-          .getPositionStream(distanceFilter: _recordingDistanceFilter)
-          .listen((position) {
-        if (!_isPaused && _isRecording) {
-          _onNewPosition(position);
-        }
-      });
-
-      _isStarting = false;
+      _resolveStartAddressLatLng(first.latitude, first.longitude);
+      unawaited(_seedExplorerInBackground(tripId, null));
+      // Same shared stream keeps running: no foreground-service restart here.
+      unawaited(_ensureGpsStream());
+      _replayFixesDuringStart();
       notifyListeners();
     } catch (e) {
-      debugPrint('Error auto-starting trip: $e');
-      _isStarting = false;
-      _isRecording = false;
-      notifyListeners();
+      _abortFailedStart(trip, e);
     }
   }
 
   void _startRecordingTimer() {
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (!_isPaused && _isRecording) {
-        _elapsedSeconds++;
-        _currentTrip?.durationSeconds = _elapsedSeconds;
+      if (!_isRecording || _isPaused) return;
+      _elapsedSeconds++;
+      _currentTrip?.durationSeconds = _elapsedSeconds;
 
-        // Also check stationary timeout here so auto-stop triggers reliably
-        // even when the device is completely still and GPS stops emitting updates!
-        if (autoStopWhenStationary && !_isAutoStopping) {
-          final refTime = _stayCandidateStartTime ?? _lastSignificantMovementTime;
-          if (refTime != null) {
-            final idleMins = DateTime.now().difference(refTime).inMinutes;
-            if (idleMins >= autoStopMinutes) {
+      final now = DateTime.now();
+      // No fix for a few seconds (stopped: distance filter suppresses fixes)
+      // -> do not keep showing the last driving speed.
+      final lastFix = _lastFixTime;
+      if (_currentSpeedKmh > 0 && (lastFix == null || now.difference(lastFix).inSeconds >= 5)) {
+        _currentSpeedKmh = 0.0;
+      }
+
+      // Also check stationary timeout here so auto-stop triggers reliably
+      // even when the device is completely still and GPS stops emitting updates.
+      if (autoStopWhenStationary && !_isAutoStopping && !_isStopping) {
+        final refTime = _stayCandidateStartTime ?? _lastSignificantMovementTime;
+        if (refTime != null) {
+          final idleMins = now.difference(refTime).inMinutes;
+          if (idleMins >= autoStopMinutes) {
+            if (_hasFreshStationaryFix(now)) {
               _autoStopForStationaryDuration(idleMins);
               return;
             }
+            // No recent fix: could be parked (no fixes because of the
+            // distance filter) OR a tunnel / OEM GPS throttling mid-drive.
+            // Confirm with a fresh fix before ending the trip.
+            _verifyStationaryBeforeAutoStop(idleMins);
           }
         }
-        notifyListeners();
       }
+      notifyListeners();
     });
+  }
+
+  /// Reference point of the current stop: stay candidate or last recorded point.
+  ({double lat, double lng})? _stopReferencePoint() {
+    final cand = _stayCandidatePosition;
+    if (cand != null) return (lat: cand.latitude, lng: cand.longitude);
+    if (_currentPoints.isNotEmpty) {
+      final last = _currentPoints.last;
+      return (lat: last.latitude, lng: last.longitude);
+    }
+    return null;
+  }
+
+  bool _isStationaryNearStop(Position fix) {
+    if (fix.speed >= 1.5) return false;
+    final ref = _stopReferencePoint();
+    if (ref == null) return true;
+    final d = LocationService.calculateDistance(ref.lat, ref.lng, fix.latitude, fix.longitude);
+    return d <= 80.0;
+  }
+
+  bool _hasFreshStationaryFix(DateTime now) {
+    final lastFix = _lastFixTime;
+    final pos = _currentPosition;
+    if (lastFix == null || pos == null) return false;
+    if (now.difference(lastFix).inSeconds > 60) return false;
+    return _isStationaryNearStop(pos);
+  }
+
+  Future<void> _verifyStationaryBeforeAutoStop(int idleMins) async {
+    if (_isVerifyingStop) return;
+    final now = DateTime.now();
+    final nextAt = _nextStopVerifyAt;
+    if (nextAt != null && now.isBefore(nextAt)) return;
+    _isVerifyingStop = true;
+    final trip = _currentTrip;
+
+    Position? fix;
+    try {
+      fix = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 25),
+        ),
+      );
+    } catch (_) {}
+    _isVerifyingStop = false;
+
+    if (!_isRecording || _isPaused || _isStopping || _isAutoStopping || !identical(_currentTrip, trip)) {
+      return;
+    }
+
+    if (fix == null) {
+      _nextStopVerifyAt = DateTime.now().add(const Duration(seconds: 60));
+      // Total GPS loss for a very long time (e.g. parked underground): end
+      // the trip eventually instead of recording forever.
+      final lastFix = _lastFixTime ?? trip?.startTime ?? DateTime.now();
+      final giveUpMins = autoStopMinutes * 3 < 60 ? 60 : autoStopMinutes * 3;
+      if (DateTime.now().difference(lastFix).inMinutes >= giveUpMins) {
+        _autoStopForStationaryDuration(idleMins);
+      }
+      return;
+    }
+
+    if (fix.timestamp.isAfter(DateTime.now().subtract(const Duration(seconds: 90))) &&
+        _isStationaryNearStop(fix)) {
+      _autoStopForStationaryDuration(idleMins);
+      return;
+    }
+
+    // Still moving / somewhere else: feed the fix so movement resets the timer.
+    _nextStopVerifyAt = DateTime.now().add(const Duration(seconds: 60));
+    _onGpsFix(fix);
   }
 
   void dismissAutoStartMessage() {
@@ -573,8 +926,10 @@ class TrackingProvider with ChangeNotifier {
   }) async {
     if (_isStarting || _isRecording) return false;
     _isStarting = true;
+    _fixesDuringStart.clear();
     notifyListeners();
 
+    Trip? trip;
     try {
       autoStopWhenStationary = autoStop;
       autoStopMinutes = autoStopMins;
@@ -582,8 +937,6 @@ class TrackingProvider with ChangeNotifier {
       if (vehicleType != null) {
         _currentVehicleType = vehicleType;
       }
-      lastAutoStoppedMessage = null;
-      lastAutoStartedMessage = null;
       setHomeConfig(lat: homeLat, lng: homeLng, radiusMeters: homeRadiusMeters);
       if (priorRoutes != null) {
         _cachedPriorRoutes = priorRoutes;
@@ -603,25 +956,28 @@ class TrackingProvider with ChangeNotifier {
         _locationService.requestNotificationPermissionAsync();
       }
 
-      _stopBackgroundMonitorStream();
-      _stopIdleStream();
+      // Open the shared service-backed stream now, while the user is in the
+      // app (no-op when background monitoring already keeps it open).
+      await _ensureGpsStream();
 
-      // INSTANT position resolution:
-      // 1. Use existing in-memory position (0ms)
-      // 2. If null, use the OS cached last known position (< 5ms)
-      // Never block on Geolocator.getCurrentPosition() which takes 3-8s for satellite lock!
-      if (_currentPosition == null) {
+      // INSTANT position resolution, but only from a FRESH and accurate fix:
+      // a stale cached location (e.g. from yesterday) must not become the
+      // first track point. Otherwise wait for the first live fix.
+      Position? initial = _currentPosition;
+      if (initial == null || !_isFreshFix(initial)) {
         final cached = await _locationService.getLastKnownPosition();
-        if (cached != null) {
-          _currentPosition = cached;
+        if (cached != null && (initial == null || cached.timestamp.isAfter(initial.timestamp))) {
+          initial = cached;
         }
       }
+      if (initial != null && !_isFreshFix(initial)) initial = null;
+      if (initial != null) _currentPosition = initial;
 
       final now = DateTime.now();
       final tripId = const Uuid().v4();
       final formattedDate = DateFormat('dd/MM/yyyy HH:mm').format(now);
 
-      _currentTrip = Trip(
+      trip = Trip(
         id: tripId,
         title: 'Khám phá $formattedDate',
         startTime: now,
@@ -635,73 +991,51 @@ class TrackingProvider with ChangeNotifier {
         vehicleTypesUsed: [_currentVehicleType],
       );
 
-      _currentPoints.clear();
-      _currentWaypoints.clear();
-      _currentDistanceMeters = 0.0;
-      _currentNewDistanceMeters = 0.0;
-      _currentSpeedKmh = 0.0;
-      _maxSpeed = 0.0;
-      _elapsedSeconds = 0;
-      _isRecording = true;
-      _isPaused = false;
-      _isAutoStopping = false;
-      _stayCandidateStartTime = null;
-      _lastSignificantMovementTime = DateTime.now();
-      _stayCandidatePosition = null;
-      _stayRecordedForCurrentStop = false;
-      _startAddressResolved = false;
-
-      final tracker = LiveExplorationTracker();
-      if (priorRoutes != null && priorRoutes.isNotEmpty) {
-        tracker.seedFromRoutes(priorRoutes, excludeTripId: tripId);
-      } else if (priorRoutes == null) {
-        // Fallback async seed if caller did not pass preloaded routes
-        _dbService.getAllExploredRoutes().then((routes) {
-          if (_liveExplorer == tracker && routes.isNotEmpty) {
-            final rebuilt = LiveExplorationTracker()
-              ..seedFromRoutes(routes, excludeTripId: tripId);
-            for (final pt in _currentPoints) {
-              rebuilt.addPoint(pt.latitude, pt.longitude);
-            }
-            _liveExplorer = rebuilt;
-            _currentNewDistanceMeters = rebuilt.newMeters.clamp(0.0, _currentDistanceMeters);
-            _currentTrip?.newDistance = _currentNewDistanceMeters;
-            notifyListeners();
-          }
-        }).catchError((_) {});
-      }
-      _liveExplorer = tracker;
-
-      // Start elapsed timer immediately (also monitors stationary auto-stop)
-      _startRecordingTimer();
+      _currentTrip = trip;
+      _resetRecordingCounters();
+      _liveExplorer = LiveExplorationTracker();
+      lastAutoStoppedMessage = null;
+      lastAutoStartedMessage = null;
 
       // Save initial trip to SQLite first (~2ms) so foreign key constraints are met
-      await _dbService.insertTrip(_currentTrip!);
-
-      // If we have an initial position, add it as first track point right away
-      if (_currentPosition != null) {
-        _addPointFromPosition(_currentPosition!);
-        _resolveStartAddress(_currentPosition!);
+      await _dbService.insertTrip(trip);
+      if (!identical(_currentTrip, trip)) {
+        throw StateError('Trip replaced while starting');
       }
 
-      // Subscribe to continuous location updates immediately
-      _positionSubscription?.cancel();
-      _positionSubscription = _locationService
-          .getPositionStream(distanceFilter: distanceFilter)
-          .listen((position) {
-        if (!_isPaused && _isRecording) {
-          _onNewPosition(position);
-        }
-      });
-
+      _isRecording = true;
       _isStarting = false;
+      _lastSignificantMovementTime = DateTime.now();
+
+      // Start elapsed timer (also monitors stationary auto-stop) only once the
+      // trip really exists.
+      _startRecordingTimer();
+
+      if (initial != null) {
+        _addPointFromPosition(initial);
+        _resolveStartAddress(initial);
+      }
+
+      unawaited(_seedExplorerInBackground(tripId, priorRoutes));
+      _replayFixesDuringStart();
+
       notifyListeners();
       return true;
     } catch (e) {
-      debugPrint('Error starting tracking: $e');
-      _isStarting = false;
-      _isRecording = false;
-      notifyListeners();
+      if (trip != null) {
+        _abortFailedStart(trip, e);
+      } else {
+        debugPrint('Error starting tracking: $e');
+        _isStarting = false;
+        _isRecording = false;
+        _fixesDuringStart.clear();
+        if (_backgroundMonitoringEnabled) {
+          unawaited(_ensureGpsStream());
+        } else {
+          _releaseGpsStreamIfUnneeded();
+        }
+        notifyListeners();
+      }
       return false;
     }
   }
@@ -718,6 +1052,7 @@ class TrackingProvider with ChangeNotifier {
       _currentTrip?.maxSpeed = _maxSpeed;
     }
 
+    bool addPoint = true;
     if (_currentPoints.isNotEmpty) {
       final lastPoint = _currentPoints.last;
       final dist = LocationService.calculateDistance(
@@ -727,14 +1062,20 @@ class TrackingProvider with ChangeNotifier {
         position.longitude,
       );
 
-      // Filter out GPS jump noise (>500m in 2 seconds is likely an anomaly)
-      if (dist >= 1.0 && dist < 500.0) {
+      // The shared stream uses a 5m native filter; honour a coarser user
+      // setting (10m / 20m) here.
+      if (dist < _recordingDistanceFilter) {
+        addPoint = false;
+      } else if (dist >= 1.0 && dist < 500.0) {
+        // Filter out GPS jump noise (>500m in 2 seconds is likely an anomaly)
         _currentDistanceMeters += dist;
         _currentTrip?.totalDistance = _currentDistanceMeters;
       }
     }
 
-    _addPointFromPosition(position);
+    if (addPoint) {
+      _addPointFromPosition(position);
+    }
 
     // --- Automatic Stay/Stop Point Detection ---
     _checkStationaryStop(position);
@@ -743,7 +1084,7 @@ class TrackingProvider with ChangeNotifier {
   }
 
   void _checkStationaryStop(Position position) {
-    if (_currentTrip == null) return;
+    if (_currentTrip == null || !_isRecording) return;
 
     // 1.5 m/s (~5.4 km/h): stationary or slow indoor meandering
     final isStationary = position.speed < 1.5;
@@ -770,9 +1111,11 @@ class TrackingProvider with ChangeNotifier {
             _stayRecordedForCurrentStop = true;
           }
 
-          // Auto-stop tracking when stationary too long (e.g. 15 minutes)
+          // Auto-stop tracking when stationary too long (e.g. 15 minutes):
+          // this fix is fresh and stationary near the stop point.
           if (autoStopWhenStationary &&
               !_isAutoStopping &&
+              !_isStopping &&
               duration.inMinutes >= autoStopMinutes) {
             _autoStopForStationaryDuration(duration.inMinutes);
             return;
@@ -807,7 +1150,8 @@ class TrackingProvider with ChangeNotifier {
   }
 
   Future<void> _recordAutoStayPoint(Position pos, DateTime arrivalTime) async {
-    if (_currentTrip == null) return;
+    final trip = _currentTrip;
+    if (trip == null) return;
 
     final stayPointId = const Uuid().v4();
     final now = DateTime.now();
@@ -820,7 +1164,8 @@ class TrackingProvider with ChangeNotifier {
 
     final stayPoint = StayPoint(
       id: stayPointId,
-      tripId: _currentTrip!.id,
+      // Captured before the reverse-geocode await: the trip may be stopped meanwhile.
+      tripId: trip.id,
       latitude: pos.latitude,
       longitude: pos.longitude,
       arrivalTime: arrivalTime,
@@ -830,17 +1175,24 @@ class TrackingProvider with ChangeNotifier {
     );
 
     _pendingStayPoints.add(stayPoint);
-    await _dbService.insertStayPoint(stayPoint);
+    try {
+      await _dbService.insertStayPoint(stayPoint);
+    } catch (e) {
+      debugPrint('Saving stay point failed: $e');
+    }
     notifyListeners();
   }
 
   Future<void> _autoStopForStationaryDuration(int minutes) async {
-    if (_isAutoStopping) return;
+    if (_isAutoStopping || _isStopping) return;
     _isAutoStopping = true;
     lastAutoStoppedMessage =
         'Đã tự động kết thúc và lưu hành trình do bạn đã dừng lại hơn $minutes phút.';
-    await stopTracking();
-    _isAutoStopping = false;
+    try {
+      await stopTracking();
+    } finally {
+      _isAutoStopping = false;
+    }
     onTripCompletedCallback?.call();
   }
 
@@ -912,15 +1264,17 @@ class TrackingProvider with ChangeNotifier {
   }
 
   Future<void> _addPointFromPosition(Position pos) async {
-    if (_currentTrip == null) return;
+    final trip = _currentTrip;
+    if (trip == null) return;
 
     final point = TrackPoint(
-      tripId: _currentTrip!.id,
+      tripId: trip.id,
       latitude: pos.latitude,
       longitude: pos.longitude,
       altitude: pos.altitude,
       speed: pos.speed,
       accuracy: pos.accuracy,
+      // Local wall-clock time of the fix (geolocator's Position.timestamp is UTC).
       timestamp: DateTime.now(),
       vehicleType: _currentVehicleType,
     );
@@ -931,25 +1285,37 @@ class TrackingProvider with ChangeNotifier {
       _currentNewDistanceMeters = rawNew.clamp(0.0, _currentDistanceMeters);
     }
 
-    _currentTrip!.pointCount = _currentPoints.length;
-    _currentTrip!.totalDistance = _currentDistanceMeters;
-    _currentTrip!.newDistance = _currentNewDistanceMeters;
-    _currentTrip!.avgSpeed = avgSpeedKmh / 3.6;
+    trip.pointCount = _currentPoints.length;
+    trip.totalDistance = _currentDistanceMeters;
+    trip.newDistance = _currentNewDistanceMeters;
+    trip.avgSpeed = avgSpeedKmh / 3.6;
 
     // Persist point to SQLite
-    await _dbService.insertTrackPoint(point);
-    await _dbService.updateTrip(_currentTrip!);
+    try {
+      await _dbService.insertTrackPoint(point);
+      await _dbService.updateTrip(trip);
+    } catch (e) {
+      debugPrint('Saving track point failed: $e');
+    }
   }
 
   /// Pause current tracking session
   void pauseTracking() {
     _isPaused = true;
+    _currentSpeedKmh = 0.0;
     notifyListeners();
   }
 
   /// Resume paused session
   void resumeTracking() {
     _isPaused = false;
+    // A long pause must not count as "stationary": otherwise auto-stop fires
+    // on the very next tick after resuming.
+    _lastSignificantMovementTime = DateTime.now();
+    _stayCandidateStartTime = null;
+    _stayCandidatePosition = null;
+    _stayRecordedForCurrentStop = false;
+    _nextStopVerifyAt = null;
     notifyListeners();
   }
 
@@ -983,17 +1349,17 @@ class TrackingProvider with ChangeNotifier {
 
   /// Stop tracking, finalize trip and save to SQLite
   Future<Trip?> stopTracking() async {
-    if (_currentTrip == null) return null;
+    final completedTrip = _currentTrip;
+    if (completedTrip == null || _isStopping || _isStarting || !_isRecording) return null;
+    _isStopping = true;
 
     _timer?.cancel();
     _timer = null;
-    await _positionSubscription?.cancel();
-    _positionSubscription = null;
-
     _isRecording = false;
     _isPaused = false;
+    _fixesDuringStart.clear();
 
-    final completedTrip = _currentTrip!;
+    final endPos = _currentPosition;
     completedTrip.endTime = DateTime.now();
     completedTrip.isCompleted = true;
     completedTrip.totalDistance = _currentDistanceMeters;
@@ -1005,37 +1371,54 @@ class TrackingProvider with ChangeNotifier {
     completedTrip.points = List.from(_currentPoints);
     completedTrip.waypoints = List.from(_currentWaypoints);
     _liveExplorer = null;
-
-    // Resolve end address: matching pinned place ("Nhà", "Công ty", ...), otherwise reverse geocode
-    if (_currentPosition != null) {
-      final pinnedLabel = findMatchingPinnedPlaceLabel(
-        _currentPosition!.latitude,
-        _currentPosition!.longitude,
-      );
-      if (pinnedLabel != null) {
-        completedTrip.endAddress = pinnedLabel;
-      } else {
-        try {
-          final endAddr = await _goongService.reverseGeocode(
-            _currentPosition!.latitude,
-            _currentPosition!.longitude,
-          );
-          if (endAddr != null) {
-            completedTrip.endAddress = endAddr;
-          }
-        } catch (_) {}
-      }
-    }
-
-    await _dbService.updateTrip(completedTrip);
-    _currentTrip = null;
     _currentSpeedKmh = 0.0;
 
+    // Back to monitoring on the SAME shared stream (no foreground-service
+    // restart). After a manual stop the user may still be driving: hold off
+    // auto-start until they have been parked for a moment.
+    _autoTripDetector.reset();
+    _lastMonitorSampleTime = null;
+    if (!_isAutoStopping) {
+      _startAutoStartSuppression();
+    }
+    _releaseGpsStreamIfUnneeded();
+
+    // Update the UI immediately (Stop button must not stay tappable).
     notifyListeners();
-    if (_backgroundMonitoringEnabled) {
-      _startBackgroundMonitorStream();
-    } else {
-      _startIdleStream();
+
+    try {
+      // Persist completion first so a process kill during geocoding keeps it.
+      try {
+        await _dbService.updateTrip(completedTrip);
+      } catch (e) {
+        debugPrint('Saving completed trip failed: $e');
+      }
+
+      // Resolve end address: matching pinned place ("Nhà", "Công ty", ...), otherwise reverse geocode
+      if (endPos != null) {
+        final pinnedLabel = findMatchingPinnedPlaceLabel(endPos.latitude, endPos.longitude);
+        String? endAddr = pinnedLabel;
+        if (endAddr == null) {
+          try {
+            endAddr = await _goongService.reverseGeocode(endPos.latitude, endPos.longitude);
+          } catch (_) {}
+        }
+        if (endAddr != null && endAddr.isNotEmpty) {
+          completedTrip.endAddress = endAddr;
+          try {
+            await _dbService.updateTrip(completedTrip);
+          } catch (e) {
+            debugPrint('Saving end address failed: $e');
+          }
+        }
+      }
+    } finally {
+      // Only clear the trip we completed: a new one may have started meanwhile.
+      if (identical(_currentTrip, completedTrip)) {
+        _currentTrip = null;
+      }
+      _isStopping = false;
+      notifyListeners();
     }
     return completedTrip;
   }
@@ -1044,8 +1427,7 @@ class TrackingProvider with ChangeNotifier {
   void dispose() {
     _timer?.cancel();
     _positionSubscription?.cancel();
-    _idleSubscription?.cancel();
-    _backgroundMonitorSubscription?.cancel();
+    _positionSubscription = null;
     super.dispose();
   }
 }

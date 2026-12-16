@@ -169,9 +169,13 @@ object GroupAudioHelper {
         currentRecordFile = null
     }
 
+    /** Completion callback of the clip currently playing (so stopPlayback can release its waiter). */
+    private var pendingPlaybackComplete: (() -> Unit)? = null
+
     @Synchronized
     fun playAudioBytes(context: Context, bytes: ByteArray, onComplete: () -> Unit) {
         stopPlayback()
+        pendingPlaybackComplete = onComplete
         try {
             requestTransientAudioFocus(context)
             val tmpFile = File(context.cacheDir, "ptt_play_${System.currentTimeMillis()}.m4a")
@@ -191,14 +195,14 @@ object GroupAudioHelper {
                     try { tmpFile.delete() } catch (_: Exception) {}
                     if (player == it) player = null
                     abandonTransientAudioFocus()
-                    onComplete()
+                    finishPendingPlayback()
                 }
                 setOnErrorListener { mediaPlayer, _, _ ->
                     try { mediaPlayer.release() } catch (_: Exception) {}
                     try { tmpFile.delete() } catch (_: Exception) {}
                     if (player == mediaPlayer) player = null
                     abandonTransientAudioFocus()
-                    onComplete()
+                    finishPendingPlayback()
                     true
                 }
                 prepare()
@@ -208,8 +212,15 @@ object GroupAudioHelper {
         } catch (e: Exception) {
             e.printStackTrace()
             abandonTransientAudioFocus()
-            onComplete()
+            finishPendingPlayback()
         }
+    }
+
+    @Synchronized
+    private fun finishPendingPlayback() {
+        val pending = pendingPlaybackComplete
+        pendingPlaybackComplete = null
+        pending?.invoke()
     }
 
     fun playAlertTone(context: Context, urgent: Boolean, speechText: String? = null) {
@@ -340,5 +351,10 @@ object GroupAudioHelper {
         }
         player = null
         abandonTransientAudioFocus()
+        // A stopped/replaced clip never fires onCompletion: complete it here so the
+        // Dart side awaiting playAudioBytes does not hang forever.
+        val pending = pendingPlaybackComplete
+        pendingPlaybackComplete = null
+        pending?.invoke()
     }
 }

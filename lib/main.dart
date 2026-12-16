@@ -8,6 +8,7 @@ import 'providers/trip_provider.dart';
 import 'screens/main_screen.dart';
 import 'services/offline_map_service.dart';
 import 'theme/app_theme.dart';
+import 'widgets/android_auto_bridge.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -32,7 +33,9 @@ class BanDoHanhTrinhApp extends StatelessWidget {
     return MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => MapSettingsProvider()),
-        ChangeNotifierProvider(create: (_) => TrackingProvider()),
+        // lazy: false -> background monitoring is restored right at app start,
+        // not only after MainScreen builds.
+        ChangeNotifierProvider(create: (_) => TrackingProvider(), lazy: false),
         ChangeNotifierProvider(create: (_) => TripProvider()),
         ChangeNotifierProvider(create: (_) => GroupRideProvider()),
       ],
@@ -42,7 +45,7 @@ class BanDoHanhTrinhApp extends StatelessWidget {
         theme: AppTheme.lightTheme,
         darkTheme: AppTheme.darkTheme,
         themeMode: ThemeMode.system,
-        home: const MainScreen(),
+        home: const AndroidAutoBridge(child: MainScreen()),
       ),
     );
   }

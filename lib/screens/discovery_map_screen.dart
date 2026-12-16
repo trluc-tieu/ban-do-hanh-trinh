@@ -78,6 +78,9 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
 
   Future<void> _onStopPressed(BuildContext context) async {
     final tracking = Provider.of<TrackingProvider>(context, listen: false);
+    // Double taps / a tap while the previous stop is still finalizing must not
+    // stop (or null) a trip twice.
+    if (!tracking.isRecording || tracking.isStopping || tracking.isStarting) return;
     final settings = Provider.of<MapSettingsProvider>(context, listen: false);
     final tripProvider = Provider.of<TripProvider>(context, listen: false);
 
@@ -997,7 +1000,7 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
           Tooltip(
             message: isRecording ? 'Kết thúc & Lưu hành trình' : 'Bắt đầu ghi hành trình',
             child: InkWell(
-              onTap: tracking.isStarting
+              onTap: (tracking.isStarting || tracking.isStopping)
                   ? null
                   : () => isRecording ? _onStopPressed(context) : _onPlayPressed(context),
               customBorder: const CircleBorder(),
@@ -1017,7 +1020,7 @@ class _DiscoveryMapScreenState extends State<DiscoveryMapScreen> {
                   ],
                 ),
                 alignment: Alignment.center,
-                child: tracking.isStarting
+                child: (tracking.isStarting || tracking.isStopping)
                     ? const SizedBox(
                         width: 24,
                         height: 24,

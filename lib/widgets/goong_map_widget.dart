@@ -90,12 +90,31 @@ class _GoongMapWidgetState extends State<GoongMapWidget>
   bool _isFollowingUser = false;
   double _mapRotationDeg = 0.0;
 
+  /// CompassService is a process-wide singleton; several map widgets can be
+  /// alive at once, so it is reference-counted and stopped by the last one.
+  static int _compassUsers = 0;
+
+  // --- Build memoization (build runs on every GPS fix) ---
+  /// Historical exploration polylines keyed by tripId; rebuilt only when that
+  /// trip's point list instance or length changes.
+  final Map<String, ({List<TrackPoint> source, int length, List<Polyline> polylines})>
+      _explorationPolylineCache = {};
+  List<List<double>>? _guideSource;
+  int _guideLength = -1;
+  List<Polyline> _guidePolylines = const [];
+
+  /// Photo-file existence per path; reset when the waypoint photo set changes.
+  final Map<String, bool> _photoExistsCache = {};
+  int? _photoSetSignature;
+
   @override
   void initState() {
     super.initState();
     _mapController = MapController();
     _isFollowingUser = widget.autoFollowUser;
-    CompassService().start();
+    if (_compassUsers++ == 0) {
+      CompassService().start();
+    }
 
     if (widget.onMapReady != null) {
       widget.onMapReady!(_mapController);
@@ -161,6 +180,87 @@ class _GoongMapWidgetState extends State<GoongMapWidget>
         _moveToFollow(loc);
       });
     }
+  }
+
+  @override
+  void dispose() {
+    _compassUsers = (_compassUsers - 1).clamp(0, 1 << 30);
+    if (_compassUsers == 0) {
+      CompassService().stop();
+    }
+    super.dispose();
+  }
+
+  List<Polyline> _plannedRoutePolylines(List<List<double>> polylinePoints) {
+    if (identical(polylinePoints, _guideSource) && polylinePoints.length == _guideLength) {
+      return _guidePolylines;
+    }
+    final guidePts = polylinePoints.map((p) => LatLng(p[0], p[1])).toList(growable: false);
+    _guideSource = polylinePoints;
+    _guideLength = polylinePoints.length;
+    _guidePolylines = [
+      Polyline(
+        points: guidePts,
+        strokeWidth: 7.0,
+        color: const Color(0xFFF59E0B).withValues(alpha: 0.35),
+      ),
+      Polyline(
+        points: guidePts,
+        strokeWidth: 3.5,
+        color: const Color(0xFFF59E0B),
+      ),
+    ];
+    return _guidePolylines;
+  }
+
+  List<Polyline> _explorationPolylines(Map<String, List<TrackPoint>> routes) {
+    _explorationPolylineCache.removeWhere((tripId, _) => !routes.containsKey(tripId));
+    final result = <Polyline>[];
+    routes.forEach((tripId, points) {
+      if (points.length < 2) {
+        _explorationPolylineCache.remove(tripId);
+        return;
+      }
+      final cached = _explorationPolylineCache[tripId];
+      if (cached != null && identical(cached.source, points) && cached.length == points.length) {
+        result.addAll(cached.polylines);
+        return;
+      }
+      final latLngList =
+          points.map((p) => LatLng(p.latitude, p.longitude)).toList(growable: false);
+      final polys = [
+        Polyline(
+          points: latLngList,
+          strokeWidth: 4.5,
+          color: AppTheme.discoveryNeon.withValues(alpha: 0.85),
+        ),
+      ];
+      _explorationPolylineCache[tripId] = (source: points, length: points.length, polylines: polys);
+      result.addAll(polys);
+    });
+    return result;
+  }
+
+  /// File.existsSync per photo waypoint is cached; the cache is invalidated
+  /// only when the set of photo paths changes (not on every GPS-driven build).
+  void _syncPhotoExistsCache(List<Waypoint>? waypoints) {
+    final signature = waypoints == null
+        ? null
+        : Object.hashAll(waypoints.where((w) => w.hasPhoto).map((w) => w.photoPath));
+    if (signature != _photoSetSignature) {
+      _photoSetSignature = signature;
+      _photoExistsCache.clear();
+    }
+  }
+
+  bool _photoFileExists(String path) {
+    return _photoExistsCache.putIfAbsent(path, () {
+      try {
+        return File(path).existsSync();
+      } catch (_) {
+        return false;
+      }
+    });
   }
 
   void _moveToFollow(LatLng target) {
@@ -580,39 +680,12 @@ class _GoongMapWidgetState extends State<GoongMapWidget>
     if (widget.plannedRoute != null &&
         !widget.plannedRoute!.cleared &&
         widget.plannedRoute!.polylinePoints.length >= 2) {
-      final guidePts = widget.plannedRoute!.polylinePoints
-          .map((p) => LatLng(p[0], p[1]))
-          .toList();
-      polylines.add(
-        Polyline(
-          points: guidePts,
-          strokeWidth: 7.0,
-          color: const Color(0xFFF59E0B).withValues(alpha: 0.35),
-        ),
-      );
-      polylines.add(
-        Polyline(
-          points: guidePts,
-          strokeWidth: 3.5,
-          color: const Color(0xFFF59E0B),
-        ),
-      );
+      polylines.addAll(_plannedRoutePolylines(widget.plannedRoute!.polylinePoints));
     }
 
     // 1. Add all historical explored routes if in exploration mode
     if (widget.showExplorationMode && widget.explorationRoutes != null) {
-      widget.explorationRoutes!.forEach((tripId, points) {
-        if (points.length >= 2) {
-          final latLngList = points.map((p) => LatLng(p.latitude, p.longitude)).toList();
-          polylines.add(
-            Polyline(
-              points: latLngList,
-              strokeWidth: 4.5,
-              color: AppTheme.discoveryNeon.withOpacity(0.85),
-            ),
-          );
-        }
-      });
+      polylines.addAll(_explorationPolylines(widget.explorationRoutes!));
     }
 
     // 2. Add trip polylines (either breakdown new vs repeated, or plain active polyline)
@@ -718,10 +791,11 @@ class _GoongMapWidgetState extends State<GoongMapWidget>
     }
 
     // Waypoint / POI markers
+    _syncPhotoExistsCache(widget.waypoints);
     if (widget.waypoints != null) {
       for (final wp in widget.waypoints!) {
         final isPhoto = wp.hasPhoto;
-        final hasValidFile = isPhoto && File(wp.photoPath!).existsSync();
+        final hasValidFile = isPhoto && _photoFileExists(wp.photoPath!);
         final markerColor = isPhoto ? const Color(0xFF8B5CF6) : Colors.orange;
 
         markers.add(
@@ -758,6 +832,7 @@ class _GoongMapWidgetState extends State<GoongMapWidget>
                             borderRadius: BorderRadius.circular(12),
                             child: Image.file(
                               File(wp.photoPath!),
+                              cacheWidth: 1080,
                               height: 180,
                               width: double.infinity,
                               fit: BoxFit.cover,

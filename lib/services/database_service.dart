@@ -449,8 +449,32 @@ class DatabaseService {
       }
     }
     if (data['track_points'] is List) {
+      // track_points.id is a local AUTOINCREMENT key: re-using the backup's ids
+      // with REPLACE would overwrite points of unrelated trips already in this
+      // DB. Instead replace the points of each restored trip as a whole and let
+      // SQLite assign fresh ids (inserted in the original order).
+      final rows = <Map<String, dynamic>>[];
       for (final p in data['track_points']) {
-        batch.insert('track_points', Map<String, dynamic>.from(p), conflictAlgorithm: ConflictAlgorithm.replace);
+        if (p is Map) rows.add(Map<String, dynamic>.from(p));
+      }
+      int idOf(Map<String, dynamic> r) {
+        final v = r['id'];
+        if (v is int) return v;
+        if (v is num) return v.toInt();
+        return int.tryParse('$v') ?? 0;
+      }
+      rows.sort((a, b) => idOf(a).compareTo(idOf(b)));
+
+      final restoredTripIds = <String>{
+        for (final r in rows)
+          if (r['trip_id'] != null) r['trip_id'].toString(),
+      };
+      for (final tripId in restoredTripIds) {
+        batch.delete('track_points', where: 'trip_id = ?', whereArgs: [tripId]);
+      }
+      for (final row in rows) {
+        row.remove('id');
+        batch.insert('track_points', row);
       }
     }
     if (data['waypoints'] is List) {

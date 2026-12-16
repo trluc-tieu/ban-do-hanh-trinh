@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -66,11 +65,13 @@ class StoryVideoService {
       frameDir.createSync(recursive: true);
     }
 
+    // GPU-backed images are released explicitly in `finally` (not left to GC).
+    final Map<String, ui.Image> photoImages = {};
+    ui.Image? recapUiImage;
     try {
       onProgress?.call(0.05, 'Đang chuẩn bị dữ liệu và hình ảnh...');
 
-      // 1. Preload photos
-      final Map<String, ui.Image> photoImages = {};
+      // 1. Preload photos (aspect preserved, scaled to cover a 500x500 box)
       for (final wp in selectedPhotos) {
         if (wp.photoPath != null && !photoImages.containsKey(wp.photoPath!)) {
           final img = await RecapCardService.loadUiImageFromFile(
@@ -99,12 +100,17 @@ class StoryVideoService {
       );
 
       // Preload the rendered recap card as a ui.Image for the ending video transition
+      // (recap card is 1080x1920 = same 9:16 aspect as the video, so no squash)
       final recapCodec = await ui.instantiateImageCodec(
         recapBytes,
         targetWidth: videoWidth,
         targetHeight: videoHeight,
       );
-      final recapUiImage = (await recapCodec.getNextFrame()).image;
+      try {
+        recapUiImage = (await recapCodec.getNextFrame()).image;
+      } finally {
+        recapCodec.dispose();
+      }
 
       onProgress?.call(0.20, 'Đang kết xuất hoạt ảnh cung đường và ảnh nổi bật...');
 
@@ -159,9 +165,18 @@ class StoryVideoService {
         }
 
         final pic = recorder.endRecording();
-        final img = await pic.toImage(videoWidth, videoHeight);
-        final byteData = await img.toByteData(format: ui.ImageByteFormat.png);
-        final frameBytes = byteData!.buffer.asUint8List();
+        final Uint8List frameBytes;
+        try {
+          final img = await pic.toImage(videoWidth, videoHeight);
+          try {
+            final byteData = await img.toByteData(format: ui.ImageByteFormat.png);
+            frameBytes = byteData!.buffer.asUint8List();
+          } finally {
+            img.dispose();
+          }
+        } finally {
+          pic.dispose();
+        }
 
         final framePath = '${frameDir.path}/frame_${f.toString().padLeft(4, '0')}.jpg';
         await File(framePath).writeAsBytes(frameBytes, flush: false);
@@ -225,6 +240,10 @@ class StoryVideoService {
         galleryImageUri: galleryImageUri,
       );
     } finally {
+      for (final img in photoImages.values) {
+        img.dispose();
+      }
+      recapUiImage?.dispose();
       // Clean up temporary frame folder to free disk storage
       try {
         if (frameDir.existsSync()) {

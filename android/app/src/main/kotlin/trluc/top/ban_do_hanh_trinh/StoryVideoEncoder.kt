@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -16,16 +17,42 @@ import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sin
 
 object StoryVideoEncoder {
 
+    /** Timeout (µs) for each dequeue call while draining at end-of-stream. */
+    private const val EOS_DEQUEUE_TIMEOUT_US = 10_000L
+
+    /** Max consecutive INFO_TRY_AGAIN_LATER while waiting for END_OF_STREAM (~3 s). */
+    private const val EOS_MAX_RETRIES = 300
+
+    /** Mutable state shared between the frame loop and the drain helpers. */
+    private class MuxState {
+        var videoTrackIndex = -1
+        var audioTrackIndex = -1
+        var muxerStarted = false
+        var videoSamplesWritten = 0
+        var videoEosReached = false
+        var audioEosReached = false
+    }
+
+    /** Pre-allocated working buffers reused across frames (avoids per-frame GC churn). */
+    private class FrameBuffers(val width: Int, val height: Int) {
+        val argb = IntArray(width * height)
+        val y = ByteArray(width * height)
+        val u = ByteArray((width / 2) * (height / 2))
+        val v = ByteArray((width / 2) * (height / 2))
+    }
+
     /**
      * Encodes a sequence of JPEG frame files into an MP4 video file.
      * Optionally synthesizes a gentle, royalty-free acoustic/chill background soundscape.
+     *
+     * Returns true only when the muxer actually started and at least one video
+     * sample was written. Never throws (including OutOfMemoryError).
      */
     fun encodeFramesToMp4(
         frameDir: File,
@@ -37,38 +64,30 @@ object StoryVideoEncoder {
         audioTheme: String? = null,
         onProgress: ((Float) -> Unit)? = null
     ): Boolean {
-        if (!frameDir.exists() || frameCount <= 0) return false
-        if (outputFile.exists()) outputFile.delete()
-        outputFile.parentFile?.mkdirs()
+        if (!frameDir.exists() || frameCount <= 0 || fps <= 0) return false
+        // H.264 encoders require even dimensions (4:2:0 chroma subsampling).
+        val w = (width and 1.inv()).coerceAtLeast(2)
+        val h = (height and 1.inv()).coerceAtLeast(2)
 
         var muxer: MediaMuxer? = null
         var videoCodec: MediaCodec? = null
         var audioCodec: MediaCodec? = null
+        val state = MuxState()
+        var success = false
 
         try {
+            if (outputFile.exists()) outputFile.delete()
+            outputFile.parentFile?.mkdirs()
+
             val mimeType = MediaFormat.MIMETYPE_VIDEO_AVC
-            val codecInfo = selectCodec(mimeType) ?: return false
-            val colorFormat = selectColorFormat(codecInfo, mimeType) ?: MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-
-            val videoFormat = MediaFormat.createVideoFormat(mimeType, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
-                setInteger(MediaFormat.KEY_BIT_RATE, 3_500_000)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            }
-
-            videoCodec = MediaCodec.createByCodecName(codecInfo.name)
-            videoCodec.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            videoCodec = createConfiguredVideoEncoder(mimeType, w, h, fps) ?: return false
             videoCodec.start()
 
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            var videoTrackIndex = -1
-            var audioTrackIndex = -1
-            var muxerStarted = false
 
             val videoBufferInfo = MediaCodec.BufferInfo()
             val frameDurationUs = 1_000_000L / fps
-            val isSemiPlanar = (colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)
+            val buffers = FrameBuffers(w, h)
 
             // Setup optional audio track if requested
             var hasAudio = (audioTheme != null && audioTheme != "none")
@@ -81,49 +100,53 @@ object StoryVideoEncoder {
             if (hasAudio) {
                 try {
                     val totalDurationSec = frameCount.toDouble() / fps
-                    audioData = synthesizeChillTrack(totalDurationSec, audioTheme ?: "chill")
+                    val pcm = synthesizeChillTrack(totalDurationSec, audioTheme ?: "chill")
+                    audioData = pcm
                     val aFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, 44100, 2).apply {
                         setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
                         setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                     }
-                    audioCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-                    audioCodec.configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    audioCodec.start()
+                    val ac = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                    audioCodec = ac
+                    ac.configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    ac.start()
 
                     // Queue initial audio chunk to prepare audio output format before muxer starts
-                    val aInIdx = audioCodec.dequeueInputBuffer(10_000)
+                    val aInIdx = ac.dequeueInputBuffer(10_000)
                     if (aInIdx >= 0) {
-                        val aInBuf = audioCodec.getInputBuffer(aInIdx)
+                        val aInBuf = ac.getInputBuffer(aInIdx)
                         aInBuf?.clear()
-                        val bytes = minOf(audioChunkSize, audioData.size)
-                        aInBuf?.put(audioData, 0, bytes)
+                        val bytes = minOf(audioChunkSize, pcm.size, aInBuf?.capacity() ?: audioChunkSize)
+                        aInBuf?.put(pcm, 0, bytes)
                         audioOffset = bytes
-                        audioCodec.queueInputBuffer(aInIdx, 0, bytes, 0L, 0)
+                        // Invariant: audioOffset >= size  <=>  EOS has been queued.
+                        val flags = if (audioOffset >= pcm.size) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+                        ac.queueInputBuffer(aInIdx, 0, bytes, 0L, flags)
                         audioPts = (bytes.toDouble() / (44100 * 4) * 1_000_000L).toLong()
                     }
 
                     // Poll audio encoder for format
                     for (attempt in 0..15) {
-                        val outIdx = audioCodec.dequeueOutputBuffer(audioBufferInfo, 10_000)
+                        val outIdx = ac.dequeueOutputBuffer(audioBufferInfo, 10_000)
                         if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                            audioTrackIndex = muxer.addTrack(audioCodec.outputFormat)
+                            state.audioTrackIndex = muxer.addTrack(ac.outputFormat)
                             break
                         } else if (outIdx >= 0) {
-                            audioCodec.releaseOutputBuffer(outIdx, false)
+                            ac.releaseOutputBuffer(outIdx, false)
                         }
                     }
 
-                    if (audioTrackIndex < 0) {
+                    if (state.audioTrackIndex < 0) {
                         // Audio format not obtained in time, continue as silent video
                         hasAudio = false
-                        try { audioCodec.stop() } catch (_: Exception) {}
-                        try { audioCodec.release() } catch (_: Exception) {}
+                        try { ac.stop() } catch (_: Throwable) {}
+                        try { ac.release() } catch (_: Throwable) {}
                         audioCodec = null
                     }
                 } catch (e: Exception) {
                     hasAudio = false
-                    try { audioCodec?.stop() } catch (_: Exception) {}
-                    try { audioCodec?.release() } catch (_: Exception) {}
+                    try { audioCodec?.stop() } catch (_: Throwable) {}
+                    try { audioCodec?.release() } catch (_: Throwable) {}
                     audioCodec = null
                 }
             }
@@ -136,43 +159,44 @@ object StoryVideoEncoder {
                 } else null
 
                 val scaledBitmap = if (bitmap != null) {
-                    if (bitmap.width != width || bitmap.height != height) {
-                        Bitmap.createScaledBitmap(bitmap, width, height, true)
+                    if (bitmap.width != w || bitmap.height != h) {
+                        Bitmap.createScaledBitmap(bitmap, w, h, true)
                     } else {
                         bitmap
                     }
                 } else {
-                    Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 }
 
-                val yuvBytes = bitmapToYuv420(scaledBitmap, width, height, isSemiPlanar)
-                if (scaledBitmap != bitmap) scaledBitmap.recycle()
+                bitmapToYuvPlanes(scaledBitmap, buffers)
+                if (scaledBitmap !== bitmap) scaledBitmap.recycle()
                 bitmap?.recycle()
 
+                val pts = i * frameDurationUs
+                val isLast = (i == frameCount - 1)
                 var inputQueued = false
+                var inputRetries = 0
                 while (!inputQueued) {
                     val inputBufferIndex = videoCodec.dequeueInputBuffer(10_000)
                     if (inputBufferIndex >= 0) {
-                        val inputBuffer = videoCodec.getInputBuffer(inputBufferIndex)
-                        inputBuffer?.clear()
-                        inputBuffer?.put(yuvBytes)
-
-                        val pts = i * frameDurationUs
-                        val flags = if (i == frameCount - 1) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
-                        videoCodec.queueInputBuffer(inputBufferIndex, 0, yuvBytes.size, pts, flags)
+                        val flags = if (isLast) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+                        val size = fillVideoInput(videoCodec, inputBufferIndex, buffers)
+                        videoCodec.queueInputBuffer(inputBufferIndex, 0, size, pts, flags)
                         inputQueued = true
+                    } else if (++inputRetries > 1_000) {
+                        // Encoder stalled for ~10 s without freeing an input buffer.
+                        throw IllegalStateException("Video encoder input stalled")
                     }
 
                     // Drain video output
-                    drainVideoOutput(videoCodec, videoBufferInfo, muxer, videoTrackIndex, muxerStarted) { index, started ->
-                        videoTrackIndex = index
-                        muxerStarted = started
-                    }
+                    drainVideoOutput(videoCodec, videoBufferInfo, muxer, state, isEndOfStream = false)
                 }
 
                 // If muxer has started and audio is active, queue audio chunks progressively
-                if (muxerStarted && hasAudio && audioCodec != null && audioData != null && audioOffset < audioData.size) {
-                    pumpAudio(audioCodec, audioData, audioBufferInfo, muxer, audioTrackIndex, audioOffset, audioPts, audioChunkSize) { newOffset, newPts ->
+                val ac = audioCodec
+                val pcm = audioData
+                if (state.muxerStarted && hasAudio && ac != null && pcm != null && audioOffset < pcm.size) {
+                    pumpAudio(ac, pcm, audioBufferInfo, muxer, state, audioOffset, audioPts, audioChunkSize) { newOffset, newPts ->
                         audioOffset = newOffset
                         audioPts = newPts
                     }
@@ -181,29 +205,186 @@ object StoryVideoEncoder {
                 onProgress?.invoke(i.toFloat() / frameCount.toFloat() * 0.85f)
             }
 
-            // Drain remaining video
-            drainVideoOutput(videoCodec, videoBufferInfo, muxer, videoTrackIndex, muxerStarted, isEndOfStream = true) { index, started ->
-                videoTrackIndex = index
-                muxerStarted = started
-            }
+            // Drain remaining video until END_OF_STREAM (keeps the recap ending intact)
+            drainVideoOutput(videoCodec, videoBufferInfo, muxer, state, isEndOfStream = true)
 
             // Drain remaining audio if any
-            if (muxerStarted && hasAudio && audioCodec != null && audioData != null) {
-                drainRemainingAudio(audioCodec, audioData, audioBufferInfo, muxer, audioTrackIndex, audioOffset, audioPts, audioChunkSize)
+            val ac = audioCodec
+            val pcm = audioData
+            if (state.muxerStarted && hasAudio && ac != null && pcm != null) {
+                drainRemainingAudio(ac, pcm, audioBufferInfo, muxer, state, audioOffset, audioPts, audioChunkSize)
             }
 
-            onProgress?.invoke(1.0f)
-            return true
+            success = state.muxerStarted && state.videoSamplesWritten > 0
+            if (success) onProgress?.invoke(1.0f)
+        } catch (t: Throwable) {
+            // Includes OutOfMemoryError: report failure instead of crashing the process.
+            t.printStackTrace()
+            success = false
+        } finally {
+            try { videoCodec?.stop() } catch (_: Throwable) {}
+            try { videoCodec?.release() } catch (_: Throwable) {}
+            try { audioCodec?.stop() } catch (_: Throwable) {}
+            try { audioCodec?.release() } catch (_: Throwable) {}
+            if (state.muxerStarted) {
+                try { muxer?.stop() } catch (t: Throwable) {
+                    // stop() fails when the container could not be finalized -> file unusable.
+                    t.printStackTrace()
+                    success = false
+                }
+            }
+            try { muxer?.release() } catch (_: Throwable) {}
+            if (!success) {
+                try { if (outputFile.exists()) outputFile.delete() } catch (_: Throwable) {}
+            }
+        }
+        return success
+    }
+
+    /**
+     * Picks an AVC encoder that actually supports [width]x[height] with flexible YUV input,
+     * configures it, and returns it (not started). Tries several candidates so that a
+     * codec rejecting the configuration does not abort the export.
+     */
+    private fun createConfiguredVideoEncoder(mimeType: String, width: Int, height: Int, fps: Int): MediaCodec? {
+        val format = MediaFormat.createVideoFormat(mimeType, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            setInteger(MediaFormat.KEY_BIT_RATE, 3_500_000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        }
+
+        val candidates = LinkedHashSet<String>()
+        try {
+            val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            codecList.findEncoderForFormat(format)?.let { candidates.add(it) }
+            // Additional encoders that claim support for this size + flexible YUV input.
+            for (info in codecList.codecInfos) {
+                if (!info.isEncoder) continue
+                if (info.supportedTypes.none { it.equals(mimeType, ignoreCase = true) }) continue
+                try {
+                    val caps = info.getCapabilitiesForType(mimeType)
+                    val sizeOk = caps.videoCapabilities?.isSizeSupported(width, height) ?: false
+                    val flexOk = caps.colorFormats.contains(
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+                    )
+                    if (sizeOk && flexOk) candidates.add(info.name)
+                } catch (_: Exception) {}
+            }
         } catch (e: Exception) {
             e.printStackTrace()
-            return false
-        } finally {
-            try { videoCodec?.stop() } catch (_: Exception) {}
-            try { videoCodec?.release() } catch (_: Exception) {}
-            try { audioCodec?.stop() } catch (_: Exception) {}
-            try { audioCodec?.release() } catch (_: Exception) {}
-            try { muxer?.stop() } catch (_: Exception) {}
-            try { muxer?.release() } catch (_: Exception) {}
+        }
+
+        for (name in candidates) {
+            var codec: MediaCodec? = null
+            try {
+                codec = MediaCodec.createByCodecName(name)
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                return codec
+            } catch (e: Exception) {
+                e.printStackTrace()
+                try { codec?.release() } catch (_: Throwable) {}
+            }
+        }
+
+        // Last resort: let the framework pick the default AVC encoder.
+        var fallback: MediaCodec? = null
+        return try {
+            fallback = MediaCodec.createEncoderByType(mimeType)
+            fallback.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            fallback
+        } catch (e: Exception) {
+            e.printStackTrace()
+            try { fallback?.release() } catch (_: Throwable) {}
+            null
+        }
+    }
+
+    /**
+     * Writes the current frame into the codec input slot [index], honouring each plane's
+     * rowStride / pixelStride via [MediaCodec.getInputImage]. Returns the byte size to queue.
+     */
+    private fun fillVideoInput(codec: MediaCodec, index: Int, buffers: FrameBuffers): Int {
+        val w = buffers.width
+        val h = buffers.height
+        val nominalSize = w * h * 3 / 2
+        // Read the capacity first: getInputImage() invalidates the ByteBuffer for this index.
+        val capacity = try { codec.getInputBuffer(index)?.capacity() ?: 0 } catch (_: Exception) { 0 }
+
+        val image: Image? = try { codec.getInputImage(index) } catch (_: Exception) { null }
+        if (image != null) {
+            val planes = image.planes
+            if (planes.size >= 3) {
+                val crop = image.cropRect
+                val left = crop?.left ?: 0
+                val top = crop?.top ?: 0
+                writePlane(planes[0], buffers.y, w, h, left, top)
+                writePlane(planes[1], buffers.u, w / 2, h / 2, left / 2, top / 2)
+                writePlane(planes[2], buffers.v, w / 2, h / 2, left / 2, top / 2)
+                return if (capacity > 0) capacity else nominalSize
+            }
+        }
+
+        // Fallback (should be rare): raw ByteBuffer, NV12 layout using the codec's reported stride.
+        val buf = codec.getInputBuffer(index) ?: return 0
+        buf.clear()
+        val inFmt = try { codec.inputFormat } catch (_: Exception) { null }
+        val stride = inFmt?.takeIf { it.containsKey(MediaFormat.KEY_STRIDE) }
+            ?.getInteger(MediaFormat.KEY_STRIDE)?.takeIf { it >= w } ?: w
+        val sliceHeight = inFmt?.takeIf { it.containsKey(MediaFormat.KEY_SLICE_HEIGHT) }
+            ?.getInteger(MediaFormat.KEY_SLICE_HEIGHT)?.takeIf { it >= h } ?: h
+        val cw = w / 2
+        val ch = h / 2
+        val needed = stride * sliceHeight + stride * ch
+        if (needed > buf.capacity()) {
+            // Cannot fit with padding: write tightly packed NV12 instead.
+            buf.put(buffers.y)
+            for (k in 0 until cw * ch) {
+                buf.put(buffers.u[k])
+                buf.put(buffers.v[k])
+            }
+            return buf.position()
+        }
+        for (row in 0 until h) {
+            buf.position(row * stride)
+            buf.put(buffers.y, row * w, w)
+        }
+        val uvBase = stride * sliceHeight
+        for (row in 0 until ch) {
+            var pos = uvBase + row * stride
+            val src = row * cw
+            for (col in 0 until cw) {
+                buf.put(pos, buffers.u[src + col])
+                buf.put(pos + 1, buffers.v[src + col])
+                pos += 2
+            }
+        }
+        return needed
+    }
+
+    private fun writePlane(plane: Image.Plane, src: ByteArray, w: Int, h: Int, left: Int, top: Int) {
+        val buf: ByteBuffer = plane.buffer
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        val base = top * rowStride + left * pixelStride
+        val limit = buf.limit()
+        if (pixelStride == 1) {
+            for (row in 0 until h) {
+                val pos = base + row * rowStride
+                if (pos + w > limit) break
+                buf.position(pos)
+                buf.put(src, row * w, w)
+            }
+        } else {
+            for (row in 0 until h) {
+                var pos = base + row * rowStride
+                val srcRow = row * w
+                for (col in 0 until w) {
+                    if (pos >= limit) break
+                    buf.put(pos, src[srcRow + col])
+                    pos += pixelStride
+                }
+            }
         }
     }
 
@@ -211,40 +392,84 @@ object StoryVideoEncoder {
         codec: MediaCodec,
         bufferInfo: MediaCodec.BufferInfo,
         muxer: MediaMuxer,
-        trackIndex: Int,
-        muxerStarted: Boolean,
-        isEndOfStream: Boolean = false,
-        onStateChanged: (Int, Boolean) -> Unit
+        state: MuxState,
+        isEndOfStream: Boolean
     ) {
-        var currentTrackIndex = trackIndex
-        var isStarted = muxerStarted
-
+        if (state.videoEosReached) return
+        var retries = 0
         while (true) {
-            val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)
+            val outIndex = codec.dequeueOutputBuffer(bufferInfo, if (isEndOfStream) EOS_DEQUEUE_TIMEOUT_US else 10_000L)
             if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                val newFormat = codec.outputFormat
-                currentTrackIndex = muxer.addTrack(newFormat)
-                if (!isStarted) {
-                    muxer.start()
-                    isStarted = true
+                if (state.videoTrackIndex < 0) {
+                    state.videoTrackIndex = muxer.addTrack(codec.outputFormat)
                 }
-                onStateChanged(currentTrackIndex, isStarted)
+                if (!state.muxerStarted) {
+                    muxer.start()
+                    state.muxerStarted = true
+                }
             } else if (outIndex >= 0) {
+                retries = 0
                 val outBuffer = codec.getOutputBuffer(outIndex)
-                if (outBuffer != null && isStarted && currentTrackIndex >= 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                    if (bufferInfo.size != 0) {
-                        outBuffer.position(bufferInfo.offset)
-                        outBuffer.limit(bufferInfo.offset + bufferInfo.size)
-                        muxer.writeSampleData(currentTrackIndex, outBuffer, bufferInfo)
-                    }
+                if (outBuffer != null && state.muxerStarted && state.videoTrackIndex >= 0 &&
+                    (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0
+                ) {
+                    outBuffer.position(bufferInfo.offset)
+                    outBuffer.limit(bufferInfo.offset + bufferInfo.size)
+                    muxer.writeSampleData(state.videoTrackIndex, outBuffer, bufferInfo)
+                    state.videoSamplesWritten++
                 }
                 codec.releaseOutputBuffer(outIndex, false)
-                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
-            } else {
-                if (!isEndOfStream) break
-                break
+                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    state.videoEosReached = true
+                    break
+                }
+            } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                // While frames are still being fed, return to queue more input.
+                // At end-of-stream keep polling until the encoder flushes its tail.
+                if (!isEndOfStream || ++retries > EOS_MAX_RETRIES) break
             }
+            // INFO_OUTPUT_BUFFERS_CHANGED (deprecated) -> just loop again.
         }
+    }
+
+    private fun writeAudioOutput(
+        audioCodec: MediaCodec,
+        outIndex: Int,
+        bufferInfo: MediaCodec.BufferInfo,
+        muxer: MediaMuxer,
+        state: MuxState
+    ) {
+        val outBuffer = audioCodec.getOutputBuffer(outIndex)
+        if (outBuffer != null && state.audioTrackIndex >= 0 &&
+            (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0
+        ) {
+            outBuffer.position(bufferInfo.offset)
+            outBuffer.limit(bufferInfo.offset + bufferInfo.size)
+            muxer.writeSampleData(state.audioTrackIndex, outBuffer, bufferInfo)
+        }
+        audioCodec.releaseOutputBuffer(outIndex, false)
+        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+            state.audioEosReached = true
+        }
+    }
+
+    private fun queueAudioChunk(
+        audioCodec: MediaCodec,
+        inputIndex: Int,
+        audioData: ByteArray,
+        offset: Int,
+        pts: Long,
+        chunkSize: Int
+    ): Pair<Int, Long> {
+        val inputBuffer = audioCodec.getInputBuffer(inputIndex)
+        inputBuffer?.clear()
+        val bytesToCopy = minOf(chunkSize, audioData.size - offset, inputBuffer?.capacity() ?: chunkSize)
+        inputBuffer?.put(audioData, offset, bytesToCopy)
+        val newOffset = offset + bytesToCopy
+        val flags = if (newOffset >= audioData.size) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+        audioCodec.queueInputBuffer(inputIndex, 0, bytesToCopy, pts, flags)
+        val newPts = pts + (bytesToCopy.toDouble() / (44100 * 4) * 1_000_000L).toLong()
+        return Pair(newOffset, newPts)
     }
 
     private fun pumpAudio(
@@ -252,42 +477,23 @@ object StoryVideoEncoder {
         audioData: ByteArray,
         bufferInfo: MediaCodec.BufferInfo,
         muxer: MediaMuxer,
-        audioTrackIndex: Int,
+        state: MuxState,
         offset: Int,
         pts: Long,
         chunkSize: Int,
         onUpdate: (Int, Long) -> Unit
     ) {
-        var curOffset = offset
-        var curPts = pts
-
         val inputIndex = audioCodec.dequeueInputBuffer(0)
-        if (inputIndex >= 0 && curOffset < audioData.size) {
-            val inputBuffer = audioCodec.getInputBuffer(inputIndex)
-            inputBuffer?.clear()
-            val bytesToCopy = minOf(chunkSize, audioData.size - curOffset)
-            inputBuffer?.put(audioData, curOffset, bytesToCopy)
-            curOffset += bytesToCopy
-            val flags = if (curOffset >= audioData.size) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
-            audioCodec.queueInputBuffer(inputIndex, 0, bytesToCopy, curPts, flags)
-            curPts += (bytesToCopy.toDouble() / (44100 * 4) * 1_000_000L).toLong()
-            onUpdate(curOffset, curPts)
+        if (inputIndex >= 0 && offset < audioData.size) {
+            val (newOffset, newPts) = queueAudioChunk(audioCodec, inputIndex, audioData, offset, pts, chunkSize)
+            onUpdate(newOffset, newPts)
         }
 
-        while (true) {
+        while (!state.audioEosReached) {
             val outIndex = audioCodec.dequeueOutputBuffer(bufferInfo, 0)
             if (outIndex >= 0) {
-                val outBuffer = audioCodec.getOutputBuffer(outIndex)
-                if (outBuffer != null && audioTrackIndex >= 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                    if (bufferInfo.size > 0) {
-                        outBuffer.position(bufferInfo.offset)
-                        outBuffer.limit(bufferInfo.offset + bufferInfo.size)
-                        muxer.writeSampleData(audioTrackIndex, outBuffer, bufferInfo)
-                    }
-                }
-                audioCodec.releaseOutputBuffer(outIndex, false)
-                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
-            } else {
+                writeAudioOutput(audioCodec, outIndex, bufferInfo, muxer, state)
+            } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
                 break
             }
         }
@@ -298,7 +504,7 @@ object StoryVideoEncoder {
         audioData: ByteArray,
         bufferInfo: MediaCodec.BufferInfo,
         muxer: MediaMuxer,
-        audioTrackIndex: Int,
+        state: MuxState,
         initialOffset: Int,
         initialPts: Long,
         chunkSize: Int
@@ -306,35 +512,38 @@ object StoryVideoEncoder {
         var curOffset = initialOffset
         var curPts = initialPts
 
-        while (curOffset < audioData.size) {
+        // Feed the remaining PCM (the last chunk carries END_OF_STREAM).
+        var inputRetries = 0
+        while (curOffset < audioData.size && !state.audioEosReached) {
             val inputIndex = audioCodec.dequeueInputBuffer(10_000)
             if (inputIndex >= 0) {
-                val inputBuffer = audioCodec.getInputBuffer(inputIndex)
-                inputBuffer?.clear()
-                val bytesToCopy = minOf(chunkSize, audioData.size - curOffset)
-                inputBuffer?.put(audioData, curOffset, bytesToCopy)
-                curOffset += bytesToCopy
-                val flags = if (curOffset >= audioData.size) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
-                audioCodec.queueInputBuffer(inputIndex, 0, bytesToCopy, curPts, flags)
-                curPts += (bytesToCopy.toDouble() / (44100 * 4) * 1_000_000L).toLong()
+                inputRetries = 0
+                val (newOffset, newPts) = queueAudioChunk(audioCodec, inputIndex, audioData, curOffset, curPts, chunkSize)
+                curOffset = newOffset
+                curPts = newPts
+            } else if (++inputRetries > EOS_MAX_RETRIES) {
+                break
             }
 
-            while (true) {
-                val outIndex = audioCodec.dequeueOutputBuffer(bufferInfo, 10_000)
+            while (!state.audioEosReached) {
+                val outIndex = audioCodec.dequeueOutputBuffer(bufferInfo, 0)
                 if (outIndex >= 0) {
-                    val outBuffer = audioCodec.getOutputBuffer(outIndex)
-                    if (outBuffer != null && audioTrackIndex >= 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        if (bufferInfo.size > 0) {
-                            outBuffer.position(bufferInfo.offset)
-                            outBuffer.limit(bufferInfo.offset + bufferInfo.size)
-                            muxer.writeSampleData(audioTrackIndex, outBuffer, bufferInfo)
-                        }
-                    }
-                    audioCodec.releaseOutputBuffer(outIndex, false)
-                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
-                } else {
+                    writeAudioOutput(audioCodec, outIndex, bufferInfo, muxer, state)
+                } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
                     break
                 }
+            }
+        }
+
+        // All input queued: keep draining until the encoder emits END_OF_STREAM.
+        var retries = 0
+        while (!state.audioEosReached && retries <= EOS_MAX_RETRIES) {
+            val outIndex = audioCodec.dequeueOutputBuffer(bufferInfo, EOS_DEQUEUE_TIMEOUT_US)
+            if (outIndex >= 0) {
+                retries = 0
+                writeAudioOutput(audioCodec, outIndex, bufferInfo, muxer, state)
+            } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                retries++
             }
         }
     }
@@ -391,82 +600,63 @@ object StoryVideoEncoder {
     }
 
     /**
-     * Converts a Bitmap to YUV420 format (NV12 SemiPlanar or I420 Planar).
+     * Converts a Bitmap (already sized to buffers.width x buffers.height) into separate
+     * Y / U / V planes (BT.601 limited range, 2x2-averaged chroma).
      */
-    private fun bitmapToYuv420(bitmap: Bitmap, width: Int, height: Int, isSemiPlanar: Boolean): ByteArray {
-        val ySize = width * height
-        val uvSize = width * height / 2
-        val yuv = ByteArray(ySize + uvSize)
-
-        val argb = IntArray(width * height)
+    private fun bitmapToYuvPlanes(bitmap: Bitmap, buffers: FrameBuffers) {
+        val width = buffers.width
+        val height = buffers.height
+        val argb = buffers.argb
+        val yPlane = buffers.y
+        val uPlane = buffers.u
+        val vPlane = buffers.v
         bitmap.getPixels(argb, 0, width, 0, 0, width, height)
 
-        var yIndex = 0
-        var uIndex = ySize
-        var vIndex = ySize + ySize / 4
-
         for (j in 0 until height) {
+            val rowOff = j * width
             for (i in 0 until width) {
-                val c = argb[j * width + i]
+                val c = argb[rowOff + i]
                 val r = (c shr 16) and 0xff
                 val g = (c shr 8) and 0xff
                 val b = c and 0xff
-
                 val y = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                yuv[yIndex++] = y.coerceIn(0, 255).toByte()
-
-                if (j % 2 == 0 && i % 2 == 0) {
-                    val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                    val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-
-                    if (isSemiPlanar) {
-                        yuv[uIndex++] = u.coerceIn(0, 255).toByte()
-                        yuv[uIndex++] = v.coerceIn(0, 255).toByte()
-                    } else {
-                        yuv[uIndex++] = u.coerceIn(0, 255).toByte()
-                        yuv[vIndex++] = v.coerceIn(0, 255).toByte()
-                    }
-                }
+                yPlane[rowOff + i] = y.coerceIn(0, 255).toByte()
             }
         }
-        return yuv
-    }
 
-    private fun selectCodec(mimeType: String): MediaCodecInfo? {
-        val count = MediaCodecList.getCodecCount()
-        for (i in 0 until count) {
-            val info = MediaCodecList.getCodecInfoAt(i)
-            if (!info.isEncoder) continue
-            val types = info.supportedTypes
-            for (type in types) {
-                if (type.equals(mimeType, ignoreCase = true)) {
-                    return info
-                }
+        val cw = width / 2
+        val ch = height / 2
+        for (cj in 0 until ch) {
+            val row0 = (cj * 2) * width
+            val row1 = row0 + width
+            for (ci in 0 until cw) {
+                val x = ci * 2
+                val c00 = argb[row0 + x]
+                val c01 = argb[row0 + x + 1]
+                val c10 = argb[row1 + x]
+                val c11 = argb[row1 + x + 1]
+                val r = (((c00 shr 16) and 0xff) + ((c01 shr 16) and 0xff) +
+                        ((c10 shr 16) and 0xff) + ((c11 shr 16) and 0xff)) shr 2
+                val g = (((c00 shr 8) and 0xff) + ((c01 shr 8) and 0xff) +
+                        ((c10 shr 8) and 0xff) + ((c11 shr 8) and 0xff)) shr 2
+                val b = ((c00 and 0xff) + (c01 and 0xff) + (c10 and 0xff) + (c11 and 0xff)) shr 2
+                val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
+                val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
+                val idx = cj * cw + ci
+                uPlane[idx] = u.coerceIn(0, 255).toByte()
+                vPlane[idx] = v.coerceIn(0, 255).toByte()
             }
         }
-        return null
-    }
-
-    private fun selectColorFormat(codecInfo: MediaCodecInfo, mimeType: String): Int? {
-        val caps = codecInfo.getCapabilitiesForType(mimeType)
-        for (format in caps.colorFormats) {
-            if (format == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar) {
-                return format
-            }
-        }
-        for (format in caps.colorFormats) {
-            if (format == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) {
-                return format
-            }
-        }
-        return null
     }
 
     /**
      * Saves a video or image file directly into the Android MediaStore (Gallery/Photos).
+     * Never throws (including OutOfMemoryError); returns null on failure.
      */
     fun saveMediaToGallery(context: Context, file: File, isVideo: Boolean, title: String): String? {
+        var insertedUri: Uri? = null
         try {
+            if (!file.exists() || file.length() == 0L) return null
             val resolver = context.contentResolver
             val contentUri = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             val mimeType = if (isVideo) "video/mp4" else "image/png"
@@ -483,10 +673,12 @@ object StoryVideoEncoder {
             }
 
             val uri = resolver.insert(contentUri, values) ?: return null
+            insertedUri = uri
 
-            resolver.openOutputStream(uri)?.use { out ->
+            val out = resolver.openOutputStream(uri) ?: throw IllegalStateException("Cannot open output stream")
+            out.use { o ->
                 FileInputStream(file).use { input ->
-                    input.copyTo(out)
+                    input.copyTo(o)
                 }
             }
 
@@ -497,10 +689,16 @@ object StoryVideoEncoder {
             }
 
             MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf(mimeType), null)
+            insertedUri = null // success: keep the entry
             return uri.toString()
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (t: Throwable) {
+            t.printStackTrace()
             return null
+        } finally {
+            // Remove a half-written / pending gallery entry on failure.
+            insertedUri?.let { u ->
+                try { context.contentResolver.delete(u, null, null) } catch (_: Throwable) {}
+            }
         }
     }
 }

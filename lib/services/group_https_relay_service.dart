@@ -22,6 +22,8 @@ class GroupHttpsRelayService {
   /// encrypted frames strictly <= 3900 bytes.
   static const int maxInlineCipherChars = 3900;
   static const int _voiceChunkRawChars = 2400;
+  /// Upper bound of chunks per voice clip / route (matches [_splitStringChunks]).
+  static const int _maxChunks = 100;
 
   WebSocket? _ws;
   StreamSubscription? _wsSub;
@@ -33,6 +35,24 @@ class GroupHttpsRelayService {
   bool _shouldStayConnected = false;
   bool _connected = false;
   String? _lastError;
+  int _reconnectAttempt = 0;
+
+  /// Connection generation: bumped on every connect()/disconnect(). Async work
+  /// (socket open, reconnect timers, socket callbacks) started under an older
+  /// generation is discarded so a stale reconnect can never orphan a socket.
+  int _gen = 0;
+
+  /// Estimated `localClock - ntfyServerClock`, measured from live `open` /
+  /// `keepalive` events. Used to map ntfy's server `time` of each message onto
+  /// the local clock (freshness independent of the sender's phone clock).
+  Duration? _serverClockOffset;
+  /// Latest ntfy server time (seconds) seen, used for `since=` on reconnect.
+  int? _lastServerTimeSec;
+
+  /// HTTP 429 back-off (ntfy.sh anonymous per-IP rate limit).
+  DateTime? _rateLimitedUntil;
+  int _rateLimitLevel = 0;
+
   final Map<String, _VoiceChunkBuffer> _voiceChunkBuffers = {};
   final Map<String, _RouteChunkBuffer> _routeChunkBuffers = {};
 
@@ -56,6 +76,13 @@ class GroupHttpsRelayService {
   String get activeHost => 'ntfy.sh (HTTPS 443)';
   String? get lastError => _lastError;
 
+  /// True while ntfy.sh is throttling this device (HTTP 429): callers should
+  /// skip non-essential traffic such as periodic position updates.
+  bool get isRateLimited {
+    final until = _rateLimitedUntil;
+    return until != null && DateTime.now().isBefore(until);
+  }
+
   static String deriveRelayTopic(String roomCode) {
     return GroupCryptoService.deriveTopicNamespace(roomCode)
         .replaceAll('/', '_');
@@ -64,53 +91,117 @@ class GroupHttpsRelayService {
   Future<bool> connect({required String roomCode}) async {
     await disconnect();
 
+    final gen = ++_gen;
     _roomCode = GroupCryptoService.normalizeRoomCode(roomCode);
     _hashedTopic = deriveRelayTopic(_roomCode);
     _shouldStayConnected = true;
     _lastError = null;
+    _serverClockOffset = null;
+    _lastServerTimeSec = null;
+    _rateLimitedUntil = null;
+    _rateLimitLevel = 0;
     _httpClient = http.Client();
 
-    return await _openWebSocket(since: '10m');
+    return await _openWebSocket(gen: gen, since: '10m');
   }
 
-  Future<bool> _openWebSocket({required String since}) async {
-    if (!_shouldStayConnected || _hashedTopic.isEmpty) return false;
+  Future<bool> _openWebSocket({
+    required int gen,
+    required String since,
+    bool isReconnect = false,
+  }) async {
+    if (gen != _gen || !_shouldStayConnected || _hashedTopic.isEmpty) return false;
     try {
       final wsUrl = '$defaultWsBase/$_hashedTopic/ws?since=$since';
       final ws = await WebSocket.connect(wsUrl).timeout(const Duration(seconds: 10));
-      if (!_shouldStayConnected) {
-        await ws.close();
+      // Drop sockets for a session we already left/restarted while connecting.
+      if (gen != _gen || !_shouldStayConnected) {
+        try {
+          await ws.close();
+        } catch (_) {}
+        return false;
+      }
+      // Detect half-open sockets (tunnel, Wi-Fi -> 4G switch) instead of waiting
+      // many minutes for onDone.
+      ws.pingInterval = const Duration(seconds: 20);
+
+      // Close any previous socket of this generation (should not happen, but never orphan one).
+      final oldWs = _ws;
+      await _wsSub?.cancel();
+      _wsSub = null;
+      if (oldWs != null) {
+        try {
+          await oldWs.close();
+        } catch (_) {}
+      }
+      if (gen != _gen || !_shouldStayConnected) {
+        try {
+          await ws.close();
+        } catch (_) {}
         return false;
       }
 
       _ws = ws;
       _connected = true;
       _lastError = null;
+      _reconnectAttempt = 0;
       if (!_connectionController.isClosed) {
         _connectionController.add(true);
       }
 
       _wsSub = ws.listen(
-        _handleWsFrame,
+        (raw) => _handleWsFrame(raw, gen),
         onError: (err) {
           _lastError = err.toString();
-          _handleDisconnect();
+          _handleDisconnect(gen, ws);
         },
-        onDone: _handleDisconnect,
+        onDone: () => _handleDisconnect(gen, ws),
         cancelOnError: true,
       );
       return true;
     } catch (e) {
+      if (gen != _gen) return false;
       _lastError = e.toString();
       _connected = false;
       if (!_connectionController.isClosed) {
         _connectionController.add(false);
       }
+      // A failed *re*connect previously gave up for good (one single retry).
+      if (isReconnect) {
+        _scheduleReconnect(gen);
+      }
       return false;
     }
   }
 
-  void _handleDisconnect() {
+  /// Exponential backoff with jitter: 3s, 6s, 12s ... capped at 60s.
+  void _scheduleReconnect(int gen) {
+    if (gen != _gen || !_shouldStayConnected) return;
+    _reconnectTimer?.cancel();
+    final attempt = _reconnectAttempt.clamp(0, 5);
+    _reconnectAttempt++;
+    final baseMs = (3000 * (1 << attempt)).clamp(3000, 60000);
+    final jitterMs = DateTime.now().microsecond % 1000;
+    _reconnectTimer = Timer(Duration(milliseconds: baseMs + jitterMs), () {
+      if (gen != _gen || !_shouldStayConnected) return;
+      // Resume from the last server time we saw (no gap after short outages),
+      // bounded to the 10-minute history ntfy keeps anyway.
+      String since = '2m';
+      final last = _lastServerTimeSec;
+      if (last != null) {
+        final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final offsetSec = (_serverClockOffset?.inSeconds) ?? 0;
+        final serverNowSec = nowSec - offsetSec;
+        final floor = serverNowSec - 600;
+        since = (last < floor ? floor : last).toString();
+      }
+      _openWebSocket(gen: gen, since: since, isReconnect: true);
+    });
+  }
+
+  void _handleDisconnect(int gen, WebSocket ws) {
+    // Ignore callbacks from sockets that are no longer the active one.
+    if (gen != _gen || !identical(ws, _ws)) return;
     _connected = false;
     _ws = null;
     _wsSub?.cancel();
@@ -118,51 +209,71 @@ class GroupHttpsRelayService {
     if (!_connectionController.isClosed) {
       _connectionController.add(false);
     }
-    if (_shouldStayConnected) {
-      _reconnectTimer?.cancel();
-      _reconnectTimer = Timer(const Duration(seconds: 3), () {
-        if (_shouldStayConnected) {
-          _openWebSocket(since: '2m');
-        }
-      });
-    }
+    _scheduleReconnect(gen);
   }
 
-  Future<void> _handleWsFrame(dynamic raw) async {
-    if (raw is! String) return;
+  void _handleWsFrame(dynamic raw, int gen) {
+    if (gen != _gen || raw is! String) return;
     try {
       final envelope = jsonDecode(raw);
       if (envelope is! Map<String, dynamic>) return;
-      if (envelope['event'] != 'message') return;
+      final event = envelope['event'];
+      final serverTimeSec = (envelope['time'] as num?)?.toInt();
+      final now = DateTime.now();
 
-      String? wireCipher = envelope['message']?.toString();
-      // Payloads > 4 KB (e.g. encrypted PTT voice clips) are auto-attached by ntfy.sh
-      final attachment = envelope['attachment'];
-      if (attachment is Map<String, dynamic>) {
-        final url = attachment['url']?.toString();
-        if (url != null && url.isNotEmpty && _httpClient != null) {
-          try {
-            final resp = await _httpClient!.get(Uri.parse(url)).timeout(const Duration(seconds: 8));
-            if (resp.statusCode == 200) {
-              wireCipher = utf8.decode(resp.bodyBytes);
-            }
-          } catch (_) {
-            return;
-          }
+      if (event == 'open' || event == 'keepalive') {
+        // Live control events: authoritative estimate of the server clock offset.
+        if (serverTimeSec != null) {
+          _serverClockOffset = now.difference(
+            DateTime.fromMillisecondsSinceEpoch(serverTimeSec * 1000),
+          );
+          _noteServerTime(serverTimeSec);
         }
+        return;
       }
+      if (event != 'message') return;
 
+      // Only inline messages are accepted. ntfy attachments (bodies > 4 KB) are
+      // never produced by this app (everything is chunked under 4 KB) and
+      // downloading arbitrary URLs before the HMAC check is unsafe.
+      final wireCipher = envelope['message']?.toString();
       if (wireCipher == null || wireCipher.isEmpty) return;
+      if (wireCipher.length > maxInlineCipherChars + 512) return;
 
       final decoded = GroupCryptoService.decryptJson(wireCipher, _roomCode);
       if (decoded == null) return;
 
-      handleDecryptedEnvelope(decoded);
+      DateTime receivedAt = now;
+      if (serverTimeSec != null) {
+        _noteServerTime(serverTimeSec);
+        final serverTime = DateTime.fromMillisecondsSinceEpoch(serverTimeSec * 1000);
+        final candidate = now.difference(serverTime);
+        final offset = _serverClockOffset;
+        // The smallest observed delay is the best offset estimate (live messages);
+        // replayed history shows a larger delay and must not move it.
+        if (offset == null || candidate < offset) {
+          _serverClockOffset = candidate;
+        }
+        final mapped = serverTime.add(_serverClockOffset!);
+        receivedAt = mapped.isAfter(now) ? now : mapped;
+      }
+
+      handleDecryptedEnvelope(decoded, receivedAt: receivedAt);
     } catch (_) {}
   }
 
+  void _noteServerTime(int serverTimeSec) {
+    final last = _lastServerTimeSec;
+    if (last == null || serverTimeSec > last) {
+      _lastServerTimeSec = serverTimeSec;
+    }
+  }
+
   /// Processes a decrypted E2EE envelope (including multi-chunk `ptt_c` voice clips).
-  void handleDecryptedEnvelope(Map<String, dynamic> decoded) {
+  ///
+  /// [receivedAt] is the local-clock time the message reached the relay (null in tests
+  /// or when unknown); it is attached to emitted objects for freshness checks.
+  void handleDecryptedEnvelope(Map<String, dynamic> decoded, {DateTime? receivedAt}) {
     final kind = decoded['k']?.toString();
     final data = decoded['d'];
     if (data is! Map<String, dynamic>) return;
@@ -171,7 +282,7 @@ class GroupHttpsRelayService {
       case 'm':
         final member = GroupMember.fromJson(data);
         if (member.memberId.isNotEmpty && !_memberController.isClosed) {
-          _memberController.add(member);
+          _memberController.add(member.withReceivedAt(receivedAt));
         }
         break;
       case 'leave':
@@ -183,17 +294,17 @@ class GroupHttpsRelayService {
       case 'alert':
         final alert = GroupAlert.fromJson(data);
         if (alert.id.isNotEmpty && !_alertController.isClosed) {
-          _alertController.add(alert);
+          _alertController.add(alert.withReceivedAt(receivedAt));
         }
         break;
       case 'ptt':
         final voice = GroupVoiceMessage.fromJson(data);
         if (voice.id.isNotEmpty && voice.audioBase64.isNotEmpty && !_voiceController.isClosed) {
-          _voiceController.add(voice);
+          _voiceController.add(voice.withReceivedAt(receivedAt));
         }
         break;
       case 'ptt_c':
-        _handleVoiceChunk(data);
+        _handleVoiceChunk(data, receivedAt);
         break;
       case 'route':
         final route = GroupPlannedRoute.fromJson(data);
@@ -207,18 +318,23 @@ class GroupHttpsRelayService {
       case 'cfg':
         final cfg = GroupRoomConfig.fromJson(data);
         if (!_configController.isClosed) {
-          _configController.add(cfg);
+          _configController.add(cfg.withReceivedAt(receivedAt));
         }
         break;
     }
   }
 
-  void _handleVoiceChunk(Map<String, dynamic> data) {
+  void _handleVoiceChunk(Map<String, dynamic> data, DateTime? receivedAt) {
     final id = data['id']?.toString() ?? '';
     final index = (data['i'] as num?)?.toInt() ?? -1;
     final total = (data['n'] as num?)?.toInt() ?? 0;
     final chunk = data['c']?.toString() ?? '';
-    if (id.isEmpty || index < 0 || total <= 0 || index >= total || chunk.isEmpty) {
+    if (id.isEmpty ||
+        index < 0 ||
+        total <= 0 ||
+        total > _maxChunks ||
+        index >= total ||
+        chunk.isEmpty) {
       return;
     }
 
@@ -238,8 +354,11 @@ class GroupHttpsRelayService {
         timestampMs: (data['t'] as num?)?.toInt() ?? now.millisecondsSinceEpoch,
         totalChunks: total,
         createdAt: now,
+        receivedAt: receivedAt,
       ),
     );
+    // Every chunk of one clip must agree on the chunk count.
+    if (total != buf.totalChunks) return;
 
     buf.chunks[index] = chunk;
     if (buf.chunks.length == buf.totalChunks) {
@@ -257,6 +376,7 @@ class GroupHttpsRelayService {
         audioBase64: joined.toString(),
         durationMs: buf.durationMs,
         timestamp: DateTime.fromMillisecondsSinceEpoch(buf.timestampMs),
+        receivedAt: buf.receivedAt,
       );
       if (voice.audioBase64.isNotEmpty && !_voiceController.isClosed) {
         _voiceController.add(voice);
@@ -269,7 +389,12 @@ class GroupHttpsRelayService {
     final index = (data['i'] as num?)?.toInt() ?? -1;
     final total = (data['n'] as num?)?.toInt() ?? 0;
     final chunk = data['c']?.toString() ?? '';
-    if (id.isEmpty || index < 0 || total <= 0 || index >= total || chunk.isEmpty) {
+    if (id.isEmpty ||
+        index < 0 ||
+        total <= 0 ||
+        total > _maxChunks ||
+        index >= total ||
+        chunk.isEmpty) {
       return;
     }
 
@@ -282,6 +407,8 @@ class GroupHttpsRelayService {
       id,
       () => _RouteChunkBuffer(totalChunks: total, createdAt: now),
     );
+    // Every chunk of one route must agree on the chunk count.
+    if (total != buf.totalChunks) return;
     buf.chunks[index] = chunk;
 
     if (buf.chunks.length == buf.totalChunks) {
@@ -306,7 +433,7 @@ class GroupHttpsRelayService {
   }
 
   static List<String> _splitStringChunks(String text, int chunkSize) {
-    final total = (text.length / chunkSize).ceil().clamp(1, 100);
+    final total = (text.length / chunkSize).ceil().clamp(1, _maxChunks);
     final chunks = <String>[];
     for (int i = 0; i < total; i++) {
       final start = i * chunkSize;
@@ -374,10 +501,12 @@ class GroupHttpsRelayService {
     });
   }
 
-  Future<bool> _postCipher(String cipher) async {
-    if (_hashedTopic.isEmpty || _httpClient == null) return false;
+  /// Returns the HTTP status (0 on network error / no session).
+  Future<int> _postCipher(String cipher) async {
+    final client = _httpClient;
+    if (_hashedTopic.isEmpty || client == null) return 0;
     try {
-      final resp = await _httpClient!
+      final resp = await client
           .post(
             Uri.parse('$defaultRelayBase/$_hashedTopic'),
             headers: {
@@ -387,52 +516,94 @@ class GroupHttpsRelayService {
             body: cipher,
           )
           .timeout(const Duration(seconds: 8));
+      if (resp.statusCode == 429) {
+        _onRateLimited();
+      } else if (resp.statusCode < 400) {
+        _rateLimitLevel = 0;
+        _rateLimitedUntil = null;
+      }
       if (resp.statusCode >= 400) {
         _lastError = 'Relay HTTP ${resp.statusCode}';
-        return false;
       }
-      return true;
+      return resp.statusCode;
     } catch (e) {
       _lastError = e.toString();
-      return false;
+      return 0;
     }
   }
 
-  Future<void> _publishEnvelope(String kind, Map<String, dynamic> data) async {
-    if (_hashedTopic.isEmpty || _httpClient == null) return;
+  /// 429 Too Many Requests: back off 5s, 10s, 20s, 40s (cap 60s).
+  void _onRateLimited() {
+    _rateLimitLevel = (_rateLimitLevel + 1).clamp(1, 5);
+    final seconds = (5 * (1 << (_rateLimitLevel - 1))).clamp(5, 60);
+    _rateLimitedUntil = DateTime.now().add(Duration(seconds: seconds));
+  }
+
+  /// POSTs one encrypted frame, retrying up to [retries] times with a short
+  /// back-off (longer after HTTP 429). Returns true on success.
+  Future<bool> _postWithRetry(String cipher, {int retries = 2}) async {
+    final gen = _gen;
+    for (int attempt = 0; attempt <= retries; attempt++) {
+      if (gen != _gen || _httpClient == null) return false;
+      final status = await _postCipher(cipher);
+      if (status >= 200 && status < 400) return true;
+      // Client errors other than 429 (e.g. 413 too large) will not succeed on retry.
+      if (status >= 400 && status < 500 && status != 429) return false;
+      if (attempt == retries) break;
+      final delay = status == 429
+          ? Duration(seconds: 3 + attempt * 3)
+          : Duration(milliseconds: 400 + attempt * 800);
+      await Future<void>.delayed(delay);
+    }
+    return false;
+  }
+
+  Future<bool> _publishEnvelope(
+    String kind,
+    Map<String, dynamic> data, {
+    int retries = 2,
+  }) async {
+    if (_hashedTopic.isEmpty || _httpClient == null) return false;
     final cipher = GroupCryptoService.encryptJson(
       {'k': kind, 'd': data},
       _roomCode,
     );
-    await _postCipher(cipher);
+    return _postWithRetry(cipher, retries: retries);
   }
 
-  void publishMember(GroupMember member) {
-    _publishEnvelope('m', member.toJson());
+  /// Position updates are lossy by design (the next one supersedes it): no retry,
+  /// and skipped entirely while ntfy.sh is rate limiting us.
+  Future<bool> publishMember(GroupMember member) async {
+    if (isRateLimited) return false;
+    return _publishEnvelope('m', member.toJson(), retries: 0);
   }
 
-  void clearMemberPresence(String memberId) {
-    _publishEnvelope('leave', {'id': memberId});
+  /// Announces that [memberId] left. Await it before [disconnect] (which aborts in-flight POSTs).
+  Future<bool> clearMemberPresence(String memberId) {
+    return _publishEnvelope('leave', {'id': memberId}, retries: 1);
   }
 
-  void publishRoomConfig(GroupRoomConfig config) {
-    _publishEnvelope('cfg', config.toJson());
+  /// Publishes room config (Host). Await it before [disconnect] when disbanding.
+  Future<bool> publishRoomConfig(GroupRoomConfig config) {
+    return _publishEnvelope('cfg', config.toJson());
   }
 
-  void publishAlert(GroupAlert alert) {
-    _publishEnvelope('alert', alert.toJson());
+  Future<bool> publishAlert(GroupAlert alert) {
+    return _publishEnvelope('alert', alert.toJson());
   }
 
-  Future<void> _publishEnvelopes(List<Map<String, dynamic>> envelopes) async {
-    if (_hashedTopic.isEmpty || _httpClient == null) return;
+  Future<bool> _publishEnvelopes(List<Map<String, dynamic>> envelopes) async {
+    if (_hashedTopic.isEmpty || _httpClient == null) return false;
     for (int i = 0; i < envelopes.length; i++) {
       final cipher = GroupCryptoService.encryptJson(envelopes[i], _roomCode);
-      final ok = await _postCipher(cipher);
-      if (!ok) break;
+      final ok = await _postWithRetry(cipher);
+      // A missing chunk makes the whole clip/route unusable: stop after retries failed.
+      if (!ok) return false;
       if (i + 1 < envelopes.length) {
         await Future<void>.delayed(const Duration(milliseconds: 35));
       }
     }
+    return true;
   }
 
   Future<void> publishVoiceMessage(GroupVoiceMessage voice) async {
@@ -444,19 +615,24 @@ class GroupHttpsRelayService {
   }
 
   Future<void> disconnect() async {
+    _gen++;
     _shouldStayConnected = false;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    _reconnectAttempt = 0;
     _voiceChunkBuffers.clear();
     _routeChunkBuffers.clear();
-    await _wsSub?.cancel();
+    final sub = _wsSub;
+    final ws = _ws;
+    final client = _httpClient;
     _wsSub = null;
-    try {
-      await _ws?.close();
-    } catch (_) {}
     _ws = null;
-    _httpClient?.close();
     _httpClient = null;
+    await sub?.cancel();
+    try {
+      await ws?.close();
+    } catch (_) {}
+    client?.close();
     _connected = false;
     if (!_connectionController.isClosed) {
       _connectionController.add(false);
@@ -483,6 +659,7 @@ class _VoiceChunkBuffer {
   final int timestampMs;
   final int totalChunks;
   final DateTime createdAt;
+  final DateTime? receivedAt;
   final Map<int, String> chunks = {};
 
   _VoiceChunkBuffer({
@@ -493,6 +670,7 @@ class _VoiceChunkBuffer {
     required this.timestampMs,
     required this.totalChunks,
     required this.createdAt,
+    this.receivedAt,
   });
 }
 

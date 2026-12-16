@@ -76,8 +76,31 @@ class AppVersionInfo implements Comparable<AppVersionInfo> {
 
 class AppUpdateCancelToken {
   bool _cancelled = false;
+  final List<void Function()> _listeners = [];
+
   bool get isCancelled => _cancelled;
-  void cancel() => _cancelled = true;
+
+  /// Cancels immediately: listeners abort in-flight network work so a stalled
+  /// download does not have to wait for the next chunk to notice.
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    for (final listener in List<void Function()>.from(_listeners)) {
+      try {
+        listener();
+      } catch (_) {}
+    }
+  }
+
+  void addListener(void Function() listener) => _listeners.add(listener);
+  void removeListener(void Function() listener) => _listeners.remove(listener);
+}
+
+/// Thrown when the user cancels an APK download.
+class AppUpdateCancelledException implements Exception {
+  const AppUpdateCancelledException();
+  @override
+  String toString() => 'Đã huỷ tải bản cập nhật.';
 }
 
 class AppUpdateCheckResult {
@@ -385,7 +408,17 @@ class AppUpdateService {
         : 'BanDoHanhTrinh-${updateInfo.latestVersion?.displayVersion ?? 'latest'}.apk';
     final targetFile = File(p.join(updatesDir.path, safeName));
 
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    if (cancelToken?.isCancelled == true) {
+      throw const AppUpdateCancelledException();
+    }
+
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 20)
+      ..idleTimeout = const Duration(seconds: 15);
+    // Cancelling force-closes the client, aborting a pending connect / header
+    // wait / body stream right away.
+    void abortOnCancel() => client.close(force: true);
+    cancelToken?.addListener(abortOnCancel);
     try {
       Uri downloadUri = Uri.parse(initialUrl);
 
@@ -398,7 +431,7 @@ class AppUpdateService {
         req.headers.set(HttpHeaders.acceptHeader, 'application/octet-stream');
         req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
 
-        final redirectResp = await req.close();
+        final redirectResp = await req.close().timeout(_responseHeaderTimeout);
         if (redirectResp.isRedirect ||
             redirectResp.statusCode == 302 ||
             redirectResp.statusCode == 301 ||
@@ -426,7 +459,7 @@ class AppUpdateService {
       final fileReq = await client.getUrl(downloadUri);
       fileReq.headers.set(HttpHeaders.userAgentHeader, 'BanDoHanhTrinh-Updater');
       fileReq.headers.set(HttpHeaders.acceptHeader, 'application/octet-stream, */*');
-      final fileResp = await fileReq.close();
+      final fileResp = await fileReq.close().timeout(_responseHeaderTimeout);
 
       if (fileResp.statusCode != 200) {
         await fileResp.drain<void>();
@@ -440,10 +473,26 @@ class AppUpdateService {
         onProgress: onProgress,
         cancelToken: cancelToken,
       );
+    } on TimeoutException {
+      if (cancelToken?.isCancelled == true) throw const AppUpdateCancelledException();
+      throw Exception('Máy chủ không phản hồi, vui lòng kiểm tra kết nối mạng và thử lại.');
+    } catch (e) {
+      // A force-close triggered by cancel surfaces as an HttpException/SocketException.
+      if (cancelToken?.isCancelled == true && e is! AppUpdateCancelledException) {
+        throw const AppUpdateCancelledException();
+      }
+      rethrow;
     } finally {
-      client.close(force: false);
+      cancelToken?.removeListener(abortOnCancel);
+      client.close(force: cancelToken?.isCancelled == true);
     }
   }
+
+  /// Max wait for response headers after sending a request.
+  static const Duration _responseHeaderTimeout = Duration(seconds: 30);
+
+  /// Max time without receiving any bytes before a download is considered stalled.
+  static const Duration _downloadIdleTimeout = Duration(seconds: 30);
 
   Future<File> _pipeResponseToFile({
     required HttpClientResponse response,
@@ -456,23 +505,57 @@ class AppUpdateService {
     final sink = targetFile.openWrite();
     int received = 0;
 
+    final done = Completer<void>();
+    StreamSubscription<List<int>>? sub;
+    Timer? idleTimer;
+
+    void fail(Object error) {
+      idleTimer?.cancel();
+      if (!done.isCompleted) done.completeError(error);
+    }
+
+    void resetIdleTimer() {
+      idleTimer?.cancel();
+      idleTimer = Timer(_downloadIdleTimeout, () {
+        fail(Exception(
+          'Kết nối bị gián đoạn: không nhận được dữ liệu trong '
+          '${_downloadIdleTimeout.inSeconds} giây. Vui lòng thử lại.',
+        ));
+      });
+    }
+
+    void onCancel() => fail(const AppUpdateCancelledException());
+    cancelToken?.addListener(onCancel);
+
     try {
-      await for (final chunk in response) {
-        if (cancelToken?.isCancelled == true) {
-          await sink.close();
-          if (await targetFile.exists()) {
-            await targetFile.delete();
-          }
-          throw Exception('Đã huỷ tải bản cập nhật.');
-        }
-        sink.add(chunk);
-        received += chunk.length;
-        onProgress?.call(received, total);
+      if (cancelToken?.isCancelled == true) {
+        throw const AppUpdateCancelledException();
       }
+      resetIdleTimer();
+      sub = response.listen(
+        (chunk) {
+          if (done.isCompleted) return;
+          sink.add(chunk);
+          received += chunk.length;
+          resetIdleTimer();
+          onProgress?.call(received, total);
+        },
+        onError: (Object e, StackTrace _) => fail(e),
+        onDone: () {
+          idleTimer?.cancel();
+          if (!done.isCompleted) done.complete();
+        },
+        cancelOnError: true,
+      );
+
+      await done.future;
       await sink.flush();
       await sink.close();
       return targetFile;
     } catch (e) {
+      try {
+        await sub?.cancel();
+      } catch (_) {}
       try {
         await sink.close();
       } catch (_) {}
@@ -482,6 +565,9 @@ class AppUpdateService {
         } catch (_) {}
       }
       rethrow;
+    } finally {
+      idleTimer?.cancel();
+      cancelToken?.removeListener(onCancel);
     }
   }
 

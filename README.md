@@ -31,6 +31,7 @@
 - Tự động bắt đầu ghi chuyến đi mới khi phát hiện người dùng thực sự di chuyển tốc độ cao bằng phương tiện giao thông.
 - Tự động kết thúc chuyến đi khi người dùng dừng chân lâu.
 - Tự động phát hiện điểm dừng chân `>= 2 phút` và gợi ý địa danh xung quanh để check-in 1 chạm.
+- **Để canh gác ngầm hoạt động ổn định**, cần cấp đủ: Vị trí *"Cho phép mọi lúc"*, Thông báo, *Bỏ tối ưu hoá pin* (Pin: Không hạn chế) và trên Samsung/Xiaomi/Oppo phải gỡ app khỏi danh sách *"Ứng dụng ngủ / ngủ sâu"*. Màn hình Cài đặt hiển thị trạng thái từng quyền kèm nút sửa nhanh.
 
 ### 5. Ghim Địa Điểm Thông Minh & Tìm Kiếm Từ Xa
 - **Ghim vị trí "Nhà"**: Bán kính nhận diện 50m, tự động nhận diện xuất phát hoặc kết thúc tại Nhà.
@@ -57,6 +58,15 @@
 ### 9. Cập Nhật Ứng Dụng Tự Động (GitHub Releases)
 - Tích hợp kiểm tra phiên bản mới qua GitHub API (hỗ trợ cả kho lưu trữ công khai và riêng tư thông qua GitHub Personal Access Token).
 - Tải trực tiếp file APK có thanh tiến trình % và kích hoạt trình cài đặt hệ thống Android.
+
+### 10. Đi Theo Đoàn (E2EE)
+- Tạo/nhập mã phòng 6 ký tự, chia sẻ vị trí mã hoá đầu-cuối AES-256 + HMAC qua HTTPS 443 (ntfy.sh) hoặc MQTT riêng, báo lạc đoàn, SOS, bộ đàm 1 chạm, lên lộ trình đoàn (OSRM) và bong bóng nổi trên ứng dụng khác.
+
+### 11. Android Auto
+- Hiển thị trên màn hình xe: trạng thái ghi hành trình, quãng đường, km khám phá mới, thời gian, tốc độ và thông tin đoàn (số thành viên, mất tín hiệu, cảnh báo mới nhất).
+- Nút **Bắt đầu ghi / Tạm dừng / Kết thúc** và danh sách **cảnh báo nhanh cho đoàn** (SOS, Đổ xăng, Nghỉ chân, Đợi đoàn) ngay trên màn hình xe.
+- Dùng thư viện Car App Library (mẫu giao diện chuẩn của Google, an toàn khi lái). Cần mở app trên điện thoại một lần để kết nối.
+- **Cài bản tự build (không qua Google Play)**: trong Android Auto trên điện thoại, chạm 10 lần vào *Phiên bản* để bật *Chế độ nhà phát triển* → menu ⋮ → *Cài đặt nhà phát triển* → bật **Nguồn không xác định (Unknown sources)**.
 
 ---
 
@@ -88,7 +98,7 @@ flutter pub get
 # 2. Kiểm tra phân tích mã nguồn
 flutter analyze --no-fatal-infos
 
-# 3. Chạy toàn bộ 26 unit test tự động
+# 3. Chạy toàn bộ unit test tự động
 flutter test
 
 # 4. Chạy ứng dụng trên thiết bị Android

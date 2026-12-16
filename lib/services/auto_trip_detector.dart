@@ -27,7 +27,9 @@ class AutoTripSample {
       speedMps: pos.speed,
       accuracyMeters: pos.accuracy,
       altitude: pos.altitude,
-      timestamp: pos.timestamp,
+      // geolocator timestamps are UTC: convert so trip titles, DB order and
+      // monthly stats use Vietnam local time.
+      timestamp: pos.timestamp.toLocal(),
     );
   }
 }

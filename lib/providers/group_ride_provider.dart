@@ -63,6 +63,32 @@ class GroupRideProvider with ChangeNotifier {
   int? _lastBatteryPercent;
   DateTime? _lastPublishTime;
 
+  // Last values actually published (adaptive throttling: only meaningful changes are sent).
+  double? _lastPublishedLat;
+  double? _lastPublishedLng;
+  double? _lastPublishedHeading;
+  double _lastPublishedSpeedKmh = 0.0;
+
+  /// Publish cadence (ntfy.sh anonymous per-IP rate limits: ~1 request / 5s sustained).
+  static const int _minPublishIntervalMs = 5000;
+  static const int _heartbeatIntervalSec = 30;
+  static const double _minPublishMoveMeters = 15.0;
+  static const double _minPublishHeadingDelta = 30.0;
+  static const double _minPublishSpeedDeltaKmh = 15.0;
+
+  /// Members silent for longer than this are considered departed and removed.
+  static const Duration _memberPruneAfter = Duration(minutes: 10);
+  /// A "signal lost" warning only buzzes once, and only if the loss is recent.
+  static const Duration _lostSignalBuzzWindow = Duration(minutes: 5);
+
+  /// Host identity of the room: self when hosting, else learned from the first
+  /// config (or host-flagged member) seen. Configs from any other id are ignored.
+  String? _knownHostId;
+  DateTime? _lastAppliedConfigAt;
+  DateTime? _lastConfigRepublishAt;
+  DateTime? _lastRouteRepublishAt;
+  bool _isLeaving = false;
+
   final Map<String, GroupMember> _members = {};
   final List<GroupAlert> _recentAlerts = [];
   final List<GroupVoiceMessage> _recentVoices = [];
@@ -70,9 +96,15 @@ class GroupRideProvider with ChangeNotifier {
   GroupAlert? _activeAlertBanner;
   List<SeparationWarning> _separationWarnings = [];
   final Map<String, DateTime> _lastSeparationBuzzAt = {};
+  final Set<String> _lostSignalNotified = {};
 
   bool _isRecordingPtt = false;
   bool _isPlayingPtt = false;
+  // Sequential voice playback: auto-played clips are queued instead of cutting each other off.
+  final List<GroupVoiceMessage> _voiceQueue = [];
+  bool _isDrainingVoiceQueue = false;
+  int _playToken = 0;
+  Future<void>? _currentPlayback;
   bool _autoPlayVoice = true;
   bool _bubbleEnabled = true;
   bool _hasOverlayPermission = false;
@@ -90,6 +122,8 @@ class GroupRideProvider with ChangeNotifier {
   bool get isHost => _isHost;
   bool get isConnecting => _isConnecting;
   bool get isConnected => _isConnected;
+  /// True while leaving / disbanding is in progress (UI should disable the leave button).
+  bool get isLeaving => _isLeaving;
   String get roomCode => _roomCode;
   double get separationAlertMeters => _separationAlertMeters;
   String? get lastError => _lastError;
@@ -332,33 +366,86 @@ class GroupRideProvider with ChangeNotifier {
       _httpsRelay.onRouteUpdated.listen(_onRouteEvent),
       _mqtt.onRoomConfigUpdated.listen(_onConfigEvent),
       _httpsRelay.onRoomConfigUpdated.listen(_onConfigEvent),
-      _mqtt.onConnectionChanged.listen(_onConnEvent),
-      _httpsRelay.onConnectionChanged.listen(_onConnEvent),
+      // Only the transport in use may change the connection state (disconnecting the
+      // idle transport emits `false` and used to flip the UI to "offline").
+      _mqtt.onConnectionChanged.listen((c) {
+        if (_useCustomMqtt) _onConnEvent(c);
+      }),
+      _httpsRelay.onConnectionChanged.listen((c) {
+        if (!_useCustomMqtt) _onConnEvent(c);
+      }),
     ]);
   }
 
   void _onMemberEvent(GroupMember member) {
-    if (!_isInGroup) return;
-    final isNewMember =
-        member.memberId != _myMemberId && !_members.containsKey(member.memberId);
+    if (!_isInGroup || _isLeaving) return;
+    // Our own position is managed locally; ignore echoes / replays of it.
+    if (member.memberId == _myMemberId) return;
+    final existing = _members[member.memberId];
+    // Out-of-order (older) update from the same sender clock: keep the newer one.
+    if (existing != null && member.lastUpdated.isBefore(existing.lastUpdated)) return;
+    // Replayed history of a rider that has long gone silent: do not resurrect it.
+    if (DateTime.now().difference(member.freshnessTime) > _memberPruneAfter) return;
+
+    final isNewMember = existing == null;
     _members[member.memberId] = member;
     if (member.isHost) {
-      _hostName = member.displayName;
-    }
-    // Automatically sync the active convoy route when a new teammate joins.
-    if (isNewMember && _isHost && _plannedRoute != null) {
-      if (_useCustomMqtt) {
-        _mqtt.publishPlannedRoute(_plannedRoute!);
-      } else {
-        _httpsRelay.publishPlannedRoute(_plannedRoute!);
+      _knownHostId ??= member.memberId;
+      if (member.memberId == _knownHostId) {
+        _hostName = member.displayName;
       }
+    }
+    if (isNewMember && _isHost) {
+      _republishForNewMember();
     }
     _evaluateSeparations(triggerFeedback: false);
     notifyListeners();
   }
 
+  /// Host re-publishes the room config (separation threshold, host name) and the shared
+  /// route when a new teammate appears, so late joiners beyond the relay's 10-minute
+  /// history still receive them. Rate limited: anything published within the window is
+  /// replayed to joiners by the relay anyway.
+  void _republishForNewMember() {
+    final now = DateTime.now();
+    if (_lastConfigRepublishAt == null ||
+        now.difference(_lastConfigRepublishAt!).inSeconds >= 30) {
+      _lastConfigRepublishAt = now;
+      _publishRoomConfig(_buildHostConfig());
+    }
+    final route = _plannedRoute;
+    if (route != null &&
+        (_lastRouteRepublishAt == null ||
+            now.difference(_lastRouteRepublishAt!).inSeconds >= 30)) {
+      _lastRouteRepublishAt = now;
+      if (_useCustomMqtt) {
+        _mqtt.publishPlannedRoute(route);
+      } else {
+        _httpsRelay.publishPlannedRoute(route);
+      }
+    }
+  }
+
+  GroupRoomConfig _buildHostConfig({bool disbanded = false}) {
+    return GroupRoomConfig(
+      roomCode: _roomCode,
+      hostId: _myMemberId,
+      hostName: _myDisplayName,
+      separationAlertMeters: _separationAlertMeters,
+      disbanded: disbanded,
+      updatedAt: DateTime.now(),
+    );
+  }
+
+  Future<bool> _publishRoomConfig(GroupRoomConfig cfg) {
+    return _useCustomMqtt ? _mqtt.publishRoomConfig(cfg) : _httpsRelay.publishRoomConfig(cfg);
+  }
+
   void _onMemberLeftEvent(String memberId) {
+    if (memberId == _myMemberId) return;
     if (_members.remove(memberId) != null) {
+      _lastSeparationBuzzAt.remove(memberId);
+      _lostSignalNotified.remove(memberId);
       _evaluateSeparations(triggerFeedback: false);
       notifyListeners();
     }
@@ -384,7 +471,9 @@ class GroupRideProvider with ChangeNotifier {
   void _onAlertEvent(GroupAlert alert) {
     if (!_isInGroup) return;
     if (_recentAlerts.any((a) => a.id == alert.id)) return;
-    if (DateTime.now().difference(alert.timestamp).inMinutes > 5) return;
+    // Age is measured from when the relay received it (not the sender's clock, which
+    // may be skewed): only replayed history older than 5 minutes is dropped.
+    if (DateTime.now().difference(alert.freshnessTime).inMinutes >= 5) return;
 
     _recentAlerts.insert(0, alert);
     if (_recentAlerts.length > 30) {
@@ -413,8 +502,9 @@ class GroupRideProvider with ChangeNotifier {
   void _onVoiceEvent(GroupVoiceMessage voice) {
     if (!_isInGroup) return;
     if (_recentVoices.any((v) => v.id == voice.id)) return;
-    // Ignore stale voice clips older than 2 minutes (e.g. from room history replay)
-    if (DateTime.now().difference(voice.timestamp).inSeconds > 120) return;
+    // Ignore stale voice clips older than 2 minutes (room history replay). Age is based
+    // on relay receive time, so a sender with a skewed clock is not silently dropped.
+    if (DateTime.now().difference(voice.freshnessTime).inSeconds > 120) return;
 
     _recentVoices.insert(0, voice);
     if (_recentVoices.length > 20) {
@@ -427,16 +517,26 @@ class GroupRideProvider with ChangeNotifier {
         'Vừa gửi tin nhắn bộ đàm (${(voice.durationMs / 1000).toStringAsFixed(1)}s)',
       );
       if (_autoPlayVoice) {
-        playVoiceMessage(voice);
-        return;
+        _enqueueAutoPlay(voice);
       }
     }
     notifyListeners();
   }
 
   void _onConfigEvent(GroupRoomConfig cfg) {
-    if (!_isInGroup) return;
-    if (cfg.disbanded && !_isHost) {
+    if (!_isInGroup || _isLeaving) return;
+    // Only the room's host may change config or disband it.
+    if (cfg.hostId.isEmpty) return;
+    _knownHostId ??= cfg.hostId;
+    if (cfg.hostId != _knownHostId) return;
+    // The host is the source of truth for its own config (ignore echoes).
+    if (_isHost) return;
+    // Ignore configs older than the last applied one (replayed / out-of-order).
+    final lastApplied = _lastAppliedConfigAt;
+    if (lastApplied != null && cfg.updatedAt.isBefore(lastApplied)) return;
+    _lastAppliedConfigAt = cfg.updatedAt;
+
+    if (cfg.disbanded) {
       _lastError = 'Trưởng đoàn ${cfg.hostName} đã giải tán đoàn.';
       leaveOrDisbandGroup(silent: true);
       return;
@@ -448,7 +548,7 @@ class GroupRideProvider with ChangeNotifier {
   }
 
   void _onRouteEvent(GroupPlannedRoute route) {
-    if (!_isInGroup) return;
+    if (!_isInGroup || _isLeaving) return;
     if (route.cleared) {
       _plannedRoute = null;
     } else {
@@ -503,8 +603,9 @@ class GroupRideProvider with ChangeNotifier {
     double? initialLng,
   }) async {
     final normalized = GroupCryptoService.normalizeRoomCode(roomCode);
-    if (normalized.length < 4) {
-      _lastError = 'Mã phòng đoàn cần ít nhất 4 ký tự.';
+    // Every room code ever created is exactly 6 characters (GroupCryptoService.generateRoomCode).
+    if (normalized.length != GroupCryptoService.roomCodeLength) {
+      _lastError = 'Mã phòng đoàn phải gồm đúng ${GroupCryptoService.roomCodeLength} ký tự.';
       notifyListeners();
       return false;
     }
@@ -534,6 +635,7 @@ class GroupRideProvider with ChangeNotifier {
     double? initialLat,
     double? initialLng,
   }) async {
+    if (_isLeaving || _isConnecting) return false;
     await _saveProfile(displayName, phoneNumber);
     _myVehicleType = vehicleType;
     _myColorValue = vehicleColor.toARGB32();
@@ -579,6 +681,17 @@ class GroupRideProvider with ChangeNotifier {
     _activeAlertBanner = null;
     _separationWarnings = [];
     _lastSeparationBuzzAt.clear();
+    _lostSignalNotified.clear();
+    _voiceQueue.clear();
+    _knownHostId = asHost ? _myMemberId : null;
+    _lastAppliedConfigAt = null;
+    _lastConfigRepublishAt = null;
+    _lastRouteRepublishAt = null;
+    _lastPublishTime = null;
+    _lastPublishedLat = null;
+    _lastPublishedLng = null;
+    _lastPublishedHeading = null;
+    _lastPublishedSpeedKmh = 0.0;
     _refreshBatteryLevel();
 
     if (initialLat != null && initialLng != null) {
@@ -587,26 +700,33 @@ class GroupRideProvider with ChangeNotifier {
     }
 
     if (asHost) {
-      final cfg = GroupRoomConfig(
-        roomCode: roomCode,
-        hostId: _myMemberId,
-        hostName: _myDisplayName,
-        separationAlertMeters: separationAlertMeters,
-        updatedAt: DateTime.now(),
-      );
-      if (_useCustomMqtt) {
-        _mqtt.publishRoomConfig(cfg);
-      } else {
-        _httpsRelay.publishRoomConfig(cfg);
-      }
+      _lastConfigRepublishAt = DateTime.now();
+      _publishRoomConfig(_buildHostConfig());
     }
 
     _publishCurrentState(force: true);
-    _startStandaloneGpsIfNeeded();
     _startWatchdog();
-    _startOverlayService();
+    _startOverlayAndGps();
     notifyListeners();
     return true;
+  }
+
+  /// Asks location/notification permission FIRST, then starts the keep-alive
+  /// foreground service and the standalone GPS stream.
+  ///
+  /// Previously both ran concurrently: the service called startForeground(type=location)
+  /// while the permission dialog was still open, which on Android 14+ throws
+  /// SecurityException and kills the app right after entering a room code.
+  Future<void> _startOverlayAndGps() async {
+    bool hasPerm = false;
+    try {
+      hasPerm = await _locationService.handleLocationPermission();
+    } catch (_) {}
+    if (!_isInGroup || _isLeaving) return;
+    await _startOverlayService();
+    if (hasPerm && _isInGroup && !_isLeaving) {
+      await _startStandaloneGpsIfNeeded();
+    }
   }
 
   /// Feeds updated GPS telemetry from TrackingProvider (when recording) or standalone GPS.
@@ -621,33 +741,55 @@ class GroupRideProvider with ChangeNotifier {
     if (vehicleType != null) _myVehicleType = vehicleType;
     if (vehicleColor != null) _myColorValue = vehicleColor.toARGB32();
 
-    final prevLat = _lastMyLat;
-    final prevLng = _lastMyLng;
     _lastMyLat = lat;
     _lastMyLng = lng;
     _lastMySpeedKmh = speedKmh;
     if (heading != null) _lastMyHeading = heading;
 
-    if (!_isInGroup) return;
+    if (!_isInGroup || _isLeaving) return;
+
+    // First GPS fix since joining: publish right away so teammates see us on the map.
+    if (_lastPublishedLat == null || _lastPublishedLng == null) {
+      _publishCurrentState(force: true);
+      return;
+    }
 
     final now = DateTime.now();
     final elapsedMs = _lastPublishTime == null
         ? 999999
         : now.difference(_lastPublishTime!).inMilliseconds;
-    final movedMeters = (prevLat != null && prevLng != null)
-        ? LocationService.calculateDistance(prevLat, prevLng, lat, lng)
-        : 999.0;
+    // Adaptive throttle (4G data + ntfy.sh per-IP rate limits): at most one update
+    // every 5s, and only when something meaningful changed. A stationary rider is
+    // covered by the 30s heartbeat in the watchdog.
+    if (elapsedMs < _minPublishIntervalMs) return;
 
-    // Throttle to save 4G data: publish every >= 2.5s or >= 25m displacement
-    if (elapsedMs >= 2500 || movedMeters >= 25.0) {
+    final pubLat = _lastPublishedLat;
+    final pubLng = _lastPublishedLng;
+    final movedMeters = (pubLat != null && pubLng != null)
+        ? LocationService.calculateDistance(pubLat, pubLng, lat, lng)
+        : 999.0;
+    double headingDelta = 0.0;
+    final pubHeading = _lastPublishedHeading;
+    if (heading != null && pubHeading != null) {
+      headingDelta = (heading - pubHeading).abs() % 360.0;
+      if (headingDelta > 180.0) headingDelta = 360.0 - headingDelta;
+    }
+    final speedDelta = (speedKmh - _lastPublishedSpeedKmh).abs();
+
+    final meaningful = movedMeters >= _minPublishMoveMeters ||
+        (headingDelta >= _minPublishHeadingDelta && movedMeters >= 5.0) ||
+        speedDelta >= _minPublishSpeedDeltaKmh;
+    if (meaningful) {
       _publishCurrentState(force: false);
     }
   }
 
   void _publishCurrentState({required bool force}) {
-    if (!_isInGroup) return;
+    if (!_isInGroup || _isLeaving) return;
     final now = DateTime.now();
-    if (!force && _lastPublishTime != null && now.difference(_lastPublishTime!).inMilliseconds < 2000) {
+    if (!force &&
+        _lastPublishTime != null &&
+        now.difference(_lastPublishTime!).inMilliseconds < _minPublishIntervalMs - 500) {
       return;
     }
 
@@ -668,6 +810,10 @@ class GroupRideProvider with ChangeNotifier {
 
     _members[_myMemberId] = me;
     _lastPublishTime = now;
+    _lastPublishedLat = _lastMyLat;
+    _lastPublishedLng = _lastMyLng;
+    _lastPublishedHeading = _lastMyHeading;
+    _lastPublishedSpeedKmh = _lastMySpeedKmh;
     if (_useCustomMqtt) {
       _mqtt.publishMember(me);
     } else {
@@ -815,7 +961,20 @@ class GroupRideProvider with ChangeNotifier {
   }
 
   /// Plays (or replays) a Push-to-Talk voice clip natively through speaker/Bluetooth headset.
+  ///
+  /// A manual (re)play interrupts the clip currently playing and drops clips still
+  /// waiting in the auto-play queue (the user explicitly chose what to hear).
   Future<void> playVoiceMessage(GroupVoiceMessage voice) async {
+    _voiceQueue.clear();
+    await _playVoiceNow(voice);
+  }
+
+  Future<void> _playVoiceNow(GroupVoiceMessage voice) async {
+    // Each playback owns a token: when a newer clip interrupts this one, the native side
+    // completes this call early and we must not reset the "playing" state of the newer clip.
+    final token = ++_playToken;
+    final done = Completer<void>();
+    _currentPlayback = done.future;
     try {
       final bytes = base64Decode(voice.audioBase64);
       if (bytes.isEmpty) return;
@@ -826,9 +985,43 @@ class GroupRideProvider with ChangeNotifier {
       await _audioChannel.invokeMethod<bool>('playAudioBytes', {'bytes': bytes});
     } catch (_) {
     } finally {
-      _isPlayingPtt = false;
-      _activeSpeakerName = null;
-      notifyListeners();
+      if (token == _playToken) {
+        _isPlayingPtt = false;
+        _activeSpeakerName = null;
+        _currentPlayback = null;
+        notifyListeners();
+      }
+      done.complete();
+    }
+  }
+
+  /// Auto-play: queue clips received back to back and play them one after another.
+  void _enqueueAutoPlay(GroupVoiceMessage voice) {
+    _voiceQueue.add(voice);
+    while (_voiceQueue.length > 10) {
+      _voiceQueue.removeAt(0);
+    }
+    _drainVoiceQueue();
+  }
+
+  Future<void> _drainVoiceQueue() async {
+    if (_isDrainingVoiceQueue) return;
+    _isDrainingVoiceQueue = true;
+    try {
+      while (_voiceQueue.isNotEmpty && _isInGroup) {
+        // Let a clip that is already playing (e.g. a manual replay) finish first.
+        final playing = _currentPlayback;
+        if (playing != null) {
+          try {
+            await playing;
+          } catch (_) {}
+          continue;
+        }
+        final next = _voiceQueue.removeAt(0);
+        await _playVoiceNow(next);
+      }
+    } finally {
+      _isDrainingVoiceQueue = false;
     }
   }
 
@@ -841,18 +1034,8 @@ class GroupRideProvider with ChangeNotifier {
     } catch (_) {}
 
     if (_isInGroup && _isHost) {
-      final cfg = GroupRoomConfig(
-        roomCode: _roomCode,
-        hostId: _myMemberId,
-        hostName: _myDisplayName,
-        separationAlertMeters: _separationAlertMeters,
-        updatedAt: DateTime.now(),
-      );
-      if (_useCustomMqtt) {
-        _mqtt.publishRoomConfig(cfg);
-      } else {
-        _httpsRelay.publishRoomConfig(cfg);
-      }
+      _lastConfigRepublishAt = DateTime.now();
+      _publishRoomConfig(_buildHostConfig());
     }
     _evaluateSeparations(triggerFeedback: false);
     notifyListeners();
@@ -882,63 +1065,85 @@ class GroupRideProvider with ChangeNotifier {
 
   /// Leaves the group (or disbands it for everyone if Host) and clears broker RAM.
   Future<void> leaveOrDisbandGroup({bool silent = false}) async {
-    if (_isInGroup) {
-      if (_isHost && !silent) {
-        final cfg = GroupRoomConfig(
-          roomCode: _roomCode,
-          hostId: _myMemberId,
-          hostName: _myDisplayName,
-          separationAlertMeters: _separationAlertMeters,
-          disbanded: true,
-          updatedAt: DateTime.now(),
-        );
-        if (_useCustomMqtt) {
-          _mqtt.publishRoomConfig(cfg);
-          await Future.delayed(const Duration(milliseconds: 250));
-          _mqtt.clearRoomConfig();
-        } else {
-          _httpsRelay.publishRoomConfig(cfg);
-          await Future.delayed(const Duration(milliseconds: 200));
-        }
-      }
-      if (_useCustomMqtt) {
-        _mqtt.clearMemberPresence(_myMemberId);
-      } else {
-        _httpsRelay.clearMemberPresence(_myMemberId);
-      }
-      await Future.delayed(const Duration(milliseconds: 120));
-    }
-
-    await _standaloneGpsSub?.cancel();
-    _standaloneGpsSub = null;
-    _watchdogTimer?.cancel();
-    _watchdogTimer = null;
-    await _mqtt.disconnect();
-    await _httpsRelay.disconnect();
-
-    _isInGroup = false;
-    _isHost = false;
-    _isConnecting = false;
-    _isConnected = false;
-    _roomCode = '';
-    _members.clear();
-    _plannedRoute = null;
-    _activeAlertBanner = null;
-    _separationWarnings = [];
-    _lastSeparationBuzzAt.clear();
-    await _stopOverlayService();
+    // Re-entry guard: double taps, or a disband config arriving while we are already
+    // leaving, must not run the teardown twice.
+    if (_isLeaving) return;
+    _isLeaving = true;
     notifyListeners();
+    try {
+      // Stop producing position updates first so no heartbeat can re-announce us
+      // after the "leave" message.
+      _watchdogTimer?.cancel();
+      _watchdogTimer = null;
+      final gpsSub = _standaloneGpsSub;
+      _standaloneGpsSub = null;
+      await gpsSub?.cancel();
+
+      if (_isInGroup) {
+        final pending = <Future<bool>>[];
+        if (_isHost && !silent) {
+          final cfg = _buildHostConfig(disbanded: true);
+          if (_useCustomMqtt) {
+            pending.add(_mqtt.publishRoomConfig(cfg).then((ok) async {
+              await _mqtt.clearRoomConfig();
+              return ok;
+            }));
+          } else {
+            pending.add(_httpsRelay.publishRoomConfig(cfg));
+          }
+        }
+        pending.add(_useCustomMqtt
+            ? _mqtt.clearMemberPresence(_myMemberId)
+            : _httpsRelay.clearMemberPresence(_myMemberId));
+        // disconnect() closes the HTTP client / socket and aborts in-flight requests:
+        // wait (bounded) until the leave/disband messages were actually delivered.
+        try {
+          await Future.wait(pending).timeout(const Duration(seconds: 3));
+        } catch (_) {}
+      }
+
+      await _mqtt.disconnect();
+      await _httpsRelay.disconnect();
+
+      // A GPS start that was awaiting a fix during the wait above may have subscribed.
+      final lateGpsSub = _standaloneGpsSub;
+      _standaloneGpsSub = null;
+      await lateGpsSub?.cancel();
+
+      _isInGroup = false;
+      _isHost = false;
+      _isConnecting = false;
+      _isConnected = false;
+      _roomCode = '';
+      _members.clear();
+      _plannedRoute = null;
+      _activeAlertBanner = null;
+      _separationWarnings = [];
+      _lastSeparationBuzzAt.clear();
+      _lostSignalNotified.clear();
+      _voiceQueue.clear();
+      _knownHostId = null;
+      _lastAppliedConfigAt = null;
+      await _stopOverlayService();
+    } finally {
+      _isLeaving = false;
+      notifyListeners();
+    }
   }
 
   Future<void> _startStandaloneGpsIfNeeded() async {
     await _standaloneGpsSub?.cancel();
+    _standaloneGpsSub = null;
     try {
       final hasPerm = await _locationService.handleLocationPermission();
-      if (!hasPerm) return;
+      if (!hasPerm || !_isInGroup || _isLeaving) return;
 
       // Immediately fetch a quick fix so teammates see us right away
       final quick = await _locationService.getCurrentPosition();
-      if (quick != null && _isInGroup) {
+      // User may have left the group while we were waiting for a GPS fix:
+      // do not start a stream nobody will ever cancel (battery drain).
+      if (!_isInGroup || _isLeaving) return;
+      if (quick != null) {
         updateMyLocation(
           lat: quick.latitude,
           lng: quick.longitude,
@@ -947,6 +1152,7 @@ class GroupRideProvider with ChangeNotifier {
         );
       }
 
+      await _standaloneGpsSub?.cancel();
       _standaloneGpsSub = _locationService.getIdlePositionStream(distanceFilter: 8).listen(
         (pos) {
           if (!_isInGroup) return;
@@ -965,16 +1171,35 @@ class GroupRideProvider with ChangeNotifier {
   void _startWatchdog() {
     _watchdogTimer?.cancel();
     _watchdogTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-      if (!_isInGroup) return;
+      if (!_isInGroup || _isLeaving) return;
       _refreshBatteryLevel();
-      // Heartbeat publish every 25s even when stationary so teammates know our signal is alive
+      // Heartbeat every ~30s even when stationary so teammates know our signal is alive
+      // (kept well below the 2-minute "signal lost" threshold, also of older app versions).
       if (_lastPublishTime == null ||
-          DateTime.now().difference(_lastPublishTime!).inSeconds >= 25) {
+          DateTime.now().difference(_lastPublishTime!).inSeconds >= _heartbeatIntervalSec) {
         _publishCurrentState(force: true);
       }
+      _pruneDepartedMembers();
       _evaluateSeparations(triggerFeedback: true);
       notifyListeners();
     });
+  }
+
+  /// Removes riders that have been silent for more than [_memberPruneAfter]
+  /// (left without a "leave" message, app killed, phone dead...).
+  void _pruneDepartedMembers() {
+    final now = DateTime.now();
+    final removed = <String>[];
+    _members.removeWhere((id, m) {
+      if (id == _myMemberId) return false;
+      final stale = now.difference(m.freshnessTime) > _memberPruneAfter;
+      if (stale) removed.add(id);
+      return stale;
+    });
+    for (final id in removed) {
+      _lastSeparationBuzzAt.remove(id);
+      _lostSignalNotified.remove(id);
+    }
   }
 
   void _evaluateSeparations({required bool triggerFeedback}) {
@@ -983,17 +1208,20 @@ class GroupRideProvider with ChangeNotifier {
       return;
     }
 
-    // Reference anchor is the Host (if online with GPS), else self
+    final now = DateTime.now();
+
+    // Reference anchor is the Host (if online with a fresh GPS fix), else self
     GroupMember? anchor;
     for (final m in _members.values) {
-      if (m.isHost && m.hasValidLocation) {
+      final isRoomHost =
+          _knownHostId != null ? m.memberId == _knownHostId : m.isHost;
+      if (isRoomHost && m.hasValidLocation && m.isSignalFresh(now)) {
         anchor = m;
         break;
       }
     }
     final double? refLat = anchor?.latitude ?? _lastMyLat;
     final double? refLng = anchor?.longitude ?? _lastMyLng;
-    final now = DateTime.now();
 
     final warnings = <SeparationWarning>[];
     bool shouldBuzz = false;
@@ -1008,6 +1236,10 @@ class GroupRideProvider with ChangeNotifier {
       }
       final tooFar = dist != null && dist > _separationAlertMeters;
 
+      if (!lost) {
+        _lostSignalNotified.remove(m.memberId);
+      }
+
       if (lost || tooFar) {
         warnings.add(SeparationWarning(
           member: m,
@@ -1015,10 +1247,22 @@ class GroupRideProvider with ChangeNotifier {
           isSignalLost: lost,
         ));
         if (triggerFeedback) {
-          final lastBuzz = _lastSeparationBuzzAt[m.memberId];
-          if (lastBuzz == null || now.difference(lastBuzz).inSeconds >= 45) {
-            _lastSeparationBuzzAt[m.memberId] = now;
-            shouldBuzz = true;
+          if (lost) {
+            // Signal lost: one alert is enough (no buzzing every 45s for a rider who
+            // simply went offline), and none for losses that are already old
+            // (e.g. stale riders seen in the history replay when joining).
+            if (_lostSignalNotified.add(m.memberId) &&
+                now.difference(m.freshnessTime) < _lostSignalBuzzWindow) {
+              _lastSeparationBuzzAt[m.memberId] = now;
+              shouldBuzz = true;
+            }
+          } else {
+            // Drifting too far with a live signal: remind every 45s.
+            final lastBuzz = _lastSeparationBuzzAt[m.memberId];
+            if (lastBuzz == null || now.difference(lastBuzz).inSeconds >= 45) {
+              _lastSeparationBuzzAt[m.memberId] = now;
+              shouldBuzz = true;
+            }
           }
         }
       }

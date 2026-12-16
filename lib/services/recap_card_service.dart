@@ -17,20 +17,49 @@ class RecapCardService {
   static const double cardHeight = 1920.0;
 
   /// Loads image file from disk and decodes into a [ui.Image] for Canvas drawing.
+  ///
+  /// [targetWidth] / [targetHeight] describe the box the image must *cover*:
+  /// the photo is downscaled (never upscaled) preserving its aspect ratio so
+  /// that both sides are >= the box, ready for [drawImageAspectFill] cropping.
+  /// (Passing both raw dimensions to the codec would squash it.)
+  /// The caller owns the returned image and must `dispose()` it.
   static Future<ui.Image?> loadUiImageFromFile(String filePath, {int? targetWidth, int? targetHeight}) async {
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
     try {
       final file = File(filePath);
       if (!file.existsSync()) return null;
       final bytes = await file.readAsBytes();
-      final codec = await ui.instantiateImageCodec(
-        bytes,
-        targetWidth: targetWidth,
-        targetHeight: targetHeight,
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+
+      int? decodeW;
+      int? decodeH;
+      final srcW = descriptor.width;
+      final srcH = descriptor.height;
+      if (srcW > 0 && srcH > 0 && (targetWidth != null || targetHeight != null)) {
+        final sx = targetWidth != null ? targetWidth / srcW : 0.0;
+        final sy = targetHeight != null ? targetHeight / srcH : 0.0;
+        final scale = math.max(sx, sy);
+        if (scale < 1.0) {
+          decodeW = math.max(1, (srcW * scale).round());
+          decodeH = math.max(1, (srcH * scale).round());
+        }
+      }
+
+      codec = await descriptor.instantiateCodec(
+        targetWidth: decodeW,
+        targetHeight: decodeH,
       );
       final frame = await codec.getNextFrame();
       return frame.image;
     } catch (_) {
       return null;
+    } finally {
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
     }
   }
 
@@ -41,36 +70,50 @@ class RecapCardService {
     required List<Waypoint> selectedPhotos,
     Map<String, ui.Image>? preloadedImages,
   }) async {
-    // 1. Preload any photos that weren't already preloaded
+    // 1. Preload any photos that weren't already preloaded.
+    // Images loaded here are owned (and disposed) by this method; images in
+    // [preloadedImages] stay owned by the caller.
     final imageMap = Map<String, ui.Image>.from(preloadedImages ?? {});
-    for (final wp in selectedPhotos) {
-      if (wp.photoPath != null && !imageMap.containsKey(wp.photoPath!)) {
-        final img = await loadUiImageFromFile(wp.photoPath!, targetWidth: 400, targetHeight: 400);
-        if (img != null) {
-          imageMap[wp.photoPath!] = img;
+    final ownedImages = <ui.Image>[];
+    ui.Picture? picture;
+    ui.Image? uiImage;
+    try {
+      for (final wp in selectedPhotos) {
+        if (wp.photoPath != null && !imageMap.containsKey(wp.photoPath!)) {
+          final img = await loadUiImageFromFile(wp.photoPath!, targetWidth: 400, targetHeight: 400);
+          if (img != null) {
+            imageMap[wp.photoPath!] = img;
+            ownedImages.add(img);
+          }
         }
       }
+
+      // 2. Setup recorder and canvas
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder, const Rect.fromLTWH(0, 0, cardWidth, cardHeight));
+
+      // 3. Paint the full recap card
+      paintRecapCard(
+        canvas: canvas,
+        size: const Size(cardWidth, cardHeight),
+        trip: trip,
+        points: points,
+        selectedPhotos: selectedPhotos,
+        photoImages: imageMap,
+      );
+
+      // 4. Finalize image and export PNG bytes
+      picture = recorder.endRecording();
+      uiImage = await picture.toImage(cardWidth.toInt(), cardHeight.toInt());
+      final byteData = await uiImage.toByteData(format: ui.ImageByteFormat.png);
+      return byteData!.buffer.asUint8List();
+    } finally {
+      uiImage?.dispose();
+      picture?.dispose();
+      for (final img in ownedImages) {
+        img.dispose();
+      }
     }
-
-    // 2. Setup recorder and canvas
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder, const Rect.fromLTWH(0, 0, cardWidth, cardHeight));
-
-    // 3. Paint the full recap card
-    paintRecapCard(
-      canvas: canvas,
-      size: const Size(cardWidth, cardHeight),
-      trip: trip,
-      points: points,
-      selectedPhotos: selectedPhotos,
-      photoImages: imageMap,
-    );
-
-    // 4. Finalize image and export PNG bytes
-    final picture = recorder.endRecording();
-    final uiImage = await picture.toImage(cardWidth.toInt(), cardHeight.toInt());
-    final byteData = await uiImage.toByteData(format: ui.ImageByteFormat.png);
-    return byteData!.buffer.asUint8List();
   }
 
   /// Saves the rendered PNG bytes to the application documents or cache directory.

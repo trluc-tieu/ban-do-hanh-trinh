@@ -917,19 +917,36 @@ class _GroupRideSheetState extends State<GroupRideSheet> {
 
         // Leave / Disband button
         OutlinedButton.icon(
-          onPressed: () async {
-            await group.leaveOrDisbandGroup();
-            if (context.mounted) Navigator.pop(context);
-          },
+          // Disabled while leaving: a double tap used to run the teardown twice and pop
+          // the main route underneath the sheet.
+          onPressed: group.isLeaving
+              ? null
+              : () async {
+                  final route = ModalRoute.of(context);
+                  final navigator = Navigator.of(context);
+                  await group.leaveOrDisbandGroup();
+                  // Only close this sheet if it is still the top-most route.
+                  if (route != null && route.isCurrent) {
+                    navigator.maybePop();
+                  }
+                },
           style: OutlinedButton.styleFrom(
             foregroundColor: Colors.redAccent,
             side: const BorderSide(color: Colors.redAccent),
             padding: const EdgeInsets.symmetric(vertical: 12),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           ),
-          icon: Icon(group.isHost ? Icons.cancel_outlined : Icons.logout_rounded, size: 18),
+          icon: group.isLeaving
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Icon(group.isHost ? Icons.cancel_outlined : Icons.logout_rounded, size: 18),
           label: Text(
-            group.isHost ? 'Giải tán đoàn & Xóa dữ liệu phòng' : 'Rời khỏi đoàn',
+            group.isLeaving
+                ? 'Đang rời đoàn...'
+                : (group.isHost ? 'Giải tán đoàn & Xóa dữ liệu phòng' : 'Rời khỏi đoàn'),
             style: const TextStyle(fontWeight: FontWeight.bold),
           ),
         ),

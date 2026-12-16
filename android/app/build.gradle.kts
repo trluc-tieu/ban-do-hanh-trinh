@@ -50,3 +50,8 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // Android Auto (template-based Car App Library)
+    implementation("androidx.car.app:app:1.4.0")
+}

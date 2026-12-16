@@ -418,7 +418,7 @@ class _StoryExportSheetState extends State<StoryExportSheet> {
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        Image.file(file, fit: BoxFit.cover),
+                        Image.file(file, cacheWidth: 400, fit: BoxFit.cover),
                         Container(
                           decoration: const BoxDecoration(
                             gradient: LinearGradient(
@@ -718,7 +718,8 @@ class _StoryExportSheetState extends State<StoryExportSheet> {
                 ],
               ),
               clipBehavior: Clip.antiAlias,
-              child: Image.file(recapFile, fit: BoxFit.cover),
+              // Decode the 1080x1920 card at preview size only (135dp wide).
+              child: Image.file(recapFile, cacheWidth: 405, fit: BoxFit.cover),
             ),
           ),
 

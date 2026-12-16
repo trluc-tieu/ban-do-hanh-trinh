@@ -383,16 +383,20 @@ class NearbyPlacesService {
     final httpClient = client ?? http.Client();
     final shouldClose = client == null;
     try {
-      final response = await httpClient
-          .post(
-            Uri.parse('https://overpass-api.de/api/interpreter'),
-            headers: {
-              'User-Agent': 'BanDoHanhTrinhApp/1.0 (Android; trluc.top)',
-              'Content-Type': 'application/x-www-form-urlencoded',
-            },
-            body: {'data': query},
-          )
-          .timeout(const Duration(seconds: 5));
+      // Shared app-wide Overpass throttle (avoids bursts when the picker map
+      // is panned quickly; Overpass allots few slots per IP).
+      final response = await ApiRateLimiter.overpass.run(
+        () => httpClient
+            .post(
+              Uri.parse('https://overpass-api.de/api/interpreter'),
+              headers: {
+                'User-Agent': 'BanDoHanhTrinhApp/1.0 (Android; trluc.top)',
+                'Content-Type': 'application/x-www-form-urlencoded',
+              },
+              body: {'data': query},
+            )
+            .timeout(const Duration(seconds: 5)),
+      );
 
       if (response.statusCode == 200) {
         final data = json.decode(utf8.decode(response.bodyBytes));

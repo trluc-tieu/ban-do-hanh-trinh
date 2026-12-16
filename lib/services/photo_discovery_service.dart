@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 import 'package:exif/exif.dart';
 import 'package:file_picker/file_picker.dart';
@@ -116,17 +117,97 @@ class PhotoDiscoveryService {
     return null;
   }
 
-  /// Parse GPS coordinates from an image file using EXIF
-  Future<Map<String, dynamic>?> extractExifLocation(File file) async {
+  /// Bytes read from the start of a photo for EXIF parsing. JPEG EXIF (APP1)
+  /// is limited to 64KB and sits right after SOI, so this avoids loading
+  /// multi-MB photos into memory just to read GPS tags.
+  static const int _exifHeadBytes = 128 * 1024;
+
+  /// Parse GPS coordinates from an image file using EXIF.
+  /// Only the first [_exifHeadBytes] are read; HEIC/HEIF files fall back to a
+  /// full read if their metadata box is not within that range.
+  Future<Map<String, dynamic>?> extractExifLocation(
+    File file, {
+    DateTime? fallbackTimestamp,
+  }) async {
     try {
-      final bytes = await file.readAsBytes();
-      return await extractExifLocationFromBytes(
-        bytes,
+      final fallback = fallbackTimestamp ?? await file.lastModified();
+      final head = await _readFileHead(file, _exifHeadBytes);
+      final geo = await extractExifLocationFromBytes(
+        head,
         filePath: file.path,
-        fallbackTimestamp: file.lastModifiedSync(),
+        fallbackTimestamp: fallback,
       );
+      if (geo != null) return geo;
+
+      final lower = file.path.toLowerCase();
+      final isHeif = lower.endsWith('.heic') || lower.endsWith('.heif');
+      if (isHeif && head.length >= _exifHeadBytes) {
+        final bytes = await file.readAsBytes();
+        return await extractExifLocationFromBytes(
+          bytes,
+          filePath: file.path,
+          fallbackTimestamp: fallback,
+        );
+      }
     } catch (_) {}
     return null;
+  }
+
+  static Future<Uint8List> _readFileHead(File file, int maxBytes) async {
+    final raf = await file.open();
+    try {
+      return await raf.read(maxBytes);
+    } finally {
+      await raf.close();
+    }
+  }
+
+  /// Deletes a photo file previously copied by [_persistImportedPhoto]
+  /// (only files inside `<documents>/photos/` are ever touched).
+  Future<void> deleteStoredPhotoIfOwned(String? path) async {
+    if (path == null || path.isEmpty) return;
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final ownedDir = '${docs.path}/photos/';
+      if (!path.startsWith(ownedDir)) return;
+      final file = File(path);
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
+  }
+
+  /// Copies an imported photo into app-owned storage
+  /// (`<documents>/photos/<uuid>.<ext>`) so the saved waypoint keeps working
+  /// after the OS trims the picker cache, and same-name files never collide.
+  /// Falls back to [sourcePath] if the copy fails.
+  Future<String?> _persistImportedPhoto({
+    Uint8List? bytes,
+    String? sourcePath,
+    String? originalName,
+  }) async {
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final dir = Directory('${docs.path}/photos');
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final nameForExt = originalName ?? sourcePath ?? '';
+      final dot = nameForExt.lastIndexOf('.');
+      var ext = dot >= 0 ? nameForExt.substring(dot + 1).toLowerCase() : '';
+      if (ext.isEmpty || ext.length > 5 || ext.contains('/') || ext.contains(r'\')) {
+        ext = 'jpg';
+      }
+      final dest = File('${dir.path}/${const Uuid().v4()}.$ext');
+      if (bytes != null && bytes.isNotEmpty) {
+        await dest.writeAsBytes(bytes, flush: true);
+      } else if (sourcePath != null && await File(sourcePath).exists()) {
+        await File(sourcePath).copy(dest.path);
+      } else {
+        return sourcePath;
+      }
+      return dest.path;
+    } catch (_) {
+      return sourcePath;
+    }
   }
 
   /// Pick raw original photo files without Android Photo Picker EXIF redaction
@@ -141,7 +222,6 @@ class PhotoDiscoveryService {
     }
 
     final List<Waypoint> newWaypoints = [];
-    final tempDir = await getTemporaryDirectory();
 
     for (final pFile in files) {
       Uint8List? bytes;
@@ -157,18 +237,9 @@ class PhotoDiscoveryService {
 
       if (bytes == null || bytes.isEmpty) continue;
 
-      String? localPath = pFile.path;
-      if (localPath == null || !File(localPath).existsSync()) {
-        try {
-          final tempFile = File('${tempDir.path}/${pFile.name}');
-          await tempFile.writeAsBytes(bytes);
-          localPath = tempFile.path;
-        } catch (_) {}
-      }
-
       final geo = await extractExifLocationFromBytes(
         bytes,
-        filePath: localPath,
+        filePath: pFile.path,
         fallbackTimestamp: DateTime.now(),
       );
 
@@ -185,6 +256,13 @@ class PhotoDiscoveryService {
         final placeName = address != null && address.isNotEmpty
             ? address.split(',').first.trim()
             : 'Ảnh gốc • ${DateFormat('dd/MM/yyyy HH:mm').format(time)}';
+
+        // file_picker copies into the cache dir -> persist into app storage.
+        final localPath = await _persistImportedPhoto(
+          bytes: bytes,
+          sourcePath: pFile.path,
+          originalName: pFile.name,
+        );
 
         final wp = Waypoint(
           id: const Uuid().v4(),
@@ -236,6 +314,12 @@ class PhotoDiscoveryService {
             ? address.split(',').first.trim()
             : 'Ảnh chụp • ${DateFormat('dd/MM/yyyy HH:mm').format(time)}';
 
+        // image_picker returns a cache copy -> persist into app storage.
+        final storedPath = await _persistImportedPhoto(
+          sourcePath: file.path,
+          originalName: xfile.name,
+        );
+
         final wp = Waypoint(
           id: const Uuid().v4(),
           tripId: 'photo-discovery',
@@ -244,7 +328,7 @@ class PhotoDiscoveryService {
           latitude: lat,
           longitude: lng,
           timestamp: time,
-          photoPath: file.path,
+          photoPath: storedPath,
         );
 
         await _dbService.insertWaypoint(wp);
@@ -275,57 +359,25 @@ class PhotoDiscoveryService {
       }
     } catch (_) {}
 
-    final List<File> candidateFiles = [];
-    final scannedPaths = <String>{};
-
-    final directoriesToScan = [
-      Directory('/storage/emulated/0/DCIM/Camera'),
-      Directory('/storage/emulated/0/DCIM/100ANDRO'),
-      Directory('/storage/emulated/0/DCIM'),
-      Directory('/storage/emulated/0/Pictures/Camera'),
-      Directory('/storage/emulated/0/Pictures'),
-    ];
-
-    for (final dir in directoriesToScan) {
-      try {
-        if (dir.existsSync()) {
-          final list = dir.listSync(recursive: true, followLinks: false);
-          for (final item in list) {
-            if (item is File && !scannedPaths.contains(item.path)) {
-              final lower = item.path.toLowerCase();
-              if (lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.heic')) {
-                scannedPaths.add(item.path);
-                candidateFiles.add(item);
-                if (candidateFiles.length >= 250) break;
-              }
-            }
-          }
-        }
-      } catch (_) {}
-      if (candidateFiles.length >= 250) break;
-    }
-
-    // Sort newest files first
-    try {
-      candidateFiles.sort((a, b) {
-        try {
-          return b.lastModifiedSync().compareTo(a.lastModifiedSync());
-        } catch (_) {
-          return 0;
-        }
-      });
-    } catch (_) {}
-
-    // Get already imported photo paths
+    // Get already imported photo paths (skipped before the cap is applied)
     final existingWps = await _dbService.getPhotoWaypoints();
     final existingPaths = existingWps.map((w) => w.photoPath).whereType<String>().toSet();
 
+    // Walk DCIM / Pictures off the UI isolate: skips hidden dirs such as
+    // `.thumbnails`, sorts newest-first and only then caps the result.
+    List<(String, int)> candidates = const [];
+    try {
+      candidates = await _listCameraPhotoCandidatesInBackground(existingPaths);
+    } catch (_) {}
+
     final List<Waypoint> newWaypoints = [];
 
-    for (final file in candidateFiles) {
-      if (existingPaths.contains(file.path)) continue;
-
-      final geo = await extractExifLocation(file);
+    for (final (path, modifiedMs) in candidates) {
+      final file = File(path);
+      final geo = await extractExifLocation(
+        file,
+        fallbackTimestamp: DateTime.fromMillisecondsSinceEpoch(modifiedMs),
+      );
       if (geo != null) {
         final double lat = geo['latitude'];
         final double lng = geo['longitude'];
@@ -357,10 +409,81 @@ class PhotoDiscoveryService {
     }
 
     return PhotoDiscoveryResult(
-      totalSelected: candidateFiles.length,
+      totalSelected: candidates.length,
       geotaggedFound: newWaypoints.length,
       newWaypoints: newWaypoints,
     );
+  }
+
+  static const int _maxScanCandidates = 250;
+
+  /// Static so the isolate closure captures nothing but sendable values.
+  static Future<List<(String, int)>> _listCameraPhotoCandidatesInBackground(
+    Set<String> existingPaths,
+  ) {
+    return Isolate.run(
+      () => _listCameraPhotoCandidates(
+        const ['/storage/emulated/0/DCIM', '/storage/emulated/0/Pictures'],
+        existingPaths,
+        _maxScanCandidates,
+      ),
+    );
+  }
+
+  /// Runs in a background isolate: recursively lists [roots] (no symlinks,
+  /// skipping hidden `.xxx` folders), keeps JPEG/HEIC files not in [exclude],
+  /// sorts by modified time (newest first) and returns at most [limit]
+  /// `(path, modifiedMillis)` records.
+  static List<(String, int)> _listCameraPhotoCandidates(
+    List<String> roots,
+    Set<String> exclude,
+    int limit,
+  ) {
+    const maxDepth = 8;
+    const maxFilesSeen = 20000;
+    final seen = <String>{};
+    final found = <(String, int)>[];
+    var filesSeen = 0;
+
+    void walk(Directory dir, int depth) {
+      if (depth > maxDepth || filesSeen >= maxFilesSeen) return;
+      List<FileSystemEntity> entries;
+      try {
+        entries = dir.listSync(recursive: false, followLinks: false);
+      } catch (_) {
+        return;
+      }
+      for (final entity in entries) {
+        final path = entity.path;
+        final slash = path.lastIndexOf('/');
+        final name = slash >= 0 ? path.substring(slash + 1) : path;
+        if (name.startsWith('.')) continue; // .thumbnails, .trashed-*, .pending-*
+        if (entity is Directory) {
+          walk(entity, depth + 1);
+        } else if (entity is File) {
+          filesSeen++;
+          if (filesSeen >= maxFilesSeen) return;
+          final lower = name.toLowerCase();
+          if (!(lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.heic'))) {
+            continue;
+          }
+          if (exclude.contains(path) || !seen.add(path)) continue;
+          try {
+            found.add((path, entity.statSync().modified.millisecondsSinceEpoch));
+          } catch (_) {}
+        }
+      }
+    }
+
+    for (final root in roots) {
+      final dir = Directory(root);
+      try {
+        if (dir.existsSync()) walk(dir, 0);
+      } catch (_) {}
+    }
+
+    found.sort((a, b) => b.$2.compareTo(a.$2));
+    return found.length > limit ? found.sublist(0, limit) : found;
   }
 
   /// Helper to convert EXIF GPS ratio list to decimal degrees

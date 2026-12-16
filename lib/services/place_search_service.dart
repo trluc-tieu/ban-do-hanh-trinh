@@ -380,7 +380,10 @@ class PlaceSearchService {
       final url = Uri.parse(
         'https://nominatim.openstreetmap.org/search?q=${Uri.encodeComponent(query)}&format=jsonv2&addressdetails=1&limit=$limit$ccParam',
       );
-      final resp = await http.get(url, headers: _headers).timeout(const Duration(seconds: 6));
+      // Shared app-wide Nominatim throttle (1 request/second policy).
+      final resp = await ApiRateLimiter.nominatim.run(
+        () => http.get(url, headers: _headers).timeout(const Duration(seconds: 6)),
+      );
       if (resp.statusCode == 200) {
         final data = json.decode(utf8.decode(resp.bodyBytes));
         if (data is List) {

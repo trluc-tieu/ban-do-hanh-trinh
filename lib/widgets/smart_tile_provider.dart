@@ -1,9 +1,16 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:http/http.dart' as http;
 import '../services/offline_map_service.dart';
 
 /// Smart tile provider that checks local offline storage first before requesting network tiles
 /// Uses standard compliant User-Agent to avoid OpenStreetMap 403 Access Blocked errors
+///
+/// Lifecycle: flutter_map's [TileLayer] calls [dispose] on the provider it was
+/// last built with. Pass an externally-owned [httpClient] (closed by its owner,
+/// e.g. [VectorMapStyleMixin]) so the provider can be cached and reused across
+/// rebuilds / TileLayer re-creation without leaking or prematurely closing the
+/// HTTP client. Without [httpClient], NetworkTileProvider creates and closes its own.
 class SmartTileProvider extends TileProvider {
   final NetworkTileProvider _networkProvider;
 
@@ -13,8 +20,10 @@ class SmartTileProvider extends TileProvider {
   SmartTileProvider({
     Map<String, String>? headers,
     NetworkTileProvider? networkProvider,
+    http.Client? httpClient,
   })  : _networkProvider = networkProvider ??
             NetworkTileProvider(
+              httpClient: httpClient,
               headers: {
                 'User-Agent': defaultUserAgent,
                 ...?headers,

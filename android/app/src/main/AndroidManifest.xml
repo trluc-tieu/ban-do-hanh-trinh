@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -55,7 +56,24 @@
             android:name=".ConvoyOverlayService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="location|mediaPlayback" />
+            android:foregroundServiceType="location|mediaPlayback|microphone" />
+
+        <!-- Android Auto: live journey stats + convoy quick alerts on the car display -->
+        <service
+            android:name=".car.JourneyCarAppService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="androidx.car.app.CarAppService" />
+                <category android:name="androidx.car.app.category.POI" />
+            </intent-filter>
+        </service>
+
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+        <meta-data
+            android:name="androidx.car.app.minCarApiLevel"
+            android:value="1" />
 
         <provider
             android:name="androidx.core.content.FileProvider"
@@ -69,8 +87,7 @@
 
         <meta-data
             android:name="flutterEmbedding"
-            android:value="2" />
-    </application>
+            android:value="2" />    </application>
 
     <queries>
         <intent>

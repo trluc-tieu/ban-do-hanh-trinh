@@ -18,6 +18,10 @@ class GroupMqttService {
   String _activeHost = MqttBrokerConfig.defaultPublicHost;
   String? _lastError;
 
+  /// Connection generation: bumped on every connect()/disconnect() so a slow
+  /// connect attempt that finishes after the user left never installs (orphans) a client.
+  int _gen = 0;
+
   final _memberController = StreamController<GroupMember>.broadcast();
   final _memberLeftController = StreamController<String>.broadcast();
   final _alertController = StreamController<GroupAlert>.broadcast();
@@ -50,6 +54,7 @@ class GroupMqttService {
     required MqttBrokerConfig brokerConfig,
   }) async {
     await disconnect();
+    final gen = ++_gen;
     _lastError = null;
 
     _roomCode = GroupCryptoService.normalizeRoomCode(roomCode);
@@ -66,8 +71,10 @@ class GroupMqttService {
       username: brokerConfig.username.trim(),
       password: brokerConfig.password,
       memberId: memberId,
+      gen: gen,
     );
     if (ok) return true;
+    if (gen != _gen) return false;
 
     // If using default public broker, try alternative ports/transports (WSS & IPv4 fallback broker)
     if (!brokerConfig.isCustomBroker &&
@@ -118,8 +125,10 @@ class GroupMqttService {
           username: '',
           password: '',
           memberId: memberId,
+          gen: gen,
         );
         if (fbOk) return true;
+        if (gen != _gen) return false;
       }
     }
     return false;
@@ -135,7 +144,9 @@ class GroupMqttService {
     required String username,
     required String password,
     required String memberId,
+    required int gen,
   }) async {
+    if (gen != _gen) return false;
     try {
       String connectTarget = host;
       if (preferIpv4 && !useWebSocket) {
@@ -165,18 +176,19 @@ class GroupMqttService {
         client.securityContext = SecurityContext.defaultContext;
       }
 
+      // Callbacks of clients from an older generation (left / restarted session) are ignored.
       client.onConnected = () {
-        if (!_connectionController.isClosed) {
+        if (gen == _gen && !_connectionController.isClosed) {
           _connectionController.add(true);
         }
       };
       client.onDisconnected = () {
-        if (!_connectionController.isClosed) {
+        if (gen == _gen && !_connectionController.isClosed) {
           _connectionController.add(false);
         }
       };
       client.onAutoReconnected = () {
-        if (!_connectionController.isClosed) {
+        if (gen == _gen && !_connectionController.isClosed) {
           _connectionController.add(true);
         }
       };
@@ -191,7 +203,25 @@ class GroupMqttService {
       }
       client.connectionMessage = connMessage;
 
-      await client.connect().timeout(const Duration(seconds: 8));
+      try {
+        await client.connect().timeout(const Duration(seconds: 8));
+      } catch (_) {
+        // Make sure a timed-out attempt does not keep connecting/auto-reconnecting in background.
+        try {
+          client.autoReconnect = false;
+          client.disconnect();
+        } catch (_) {}
+        rethrow;
+      }
+
+      // The user left / restarted the session while we were connecting: drop this client.
+      if (gen != _gen) {
+        try {
+          client.autoReconnect = false;
+          client.disconnect();
+        } catch (_) {}
+        return false;
+      }
 
       if (client.connectionStatus?.state != MqttConnectionState.connected) {
         _lastError = 'state=${client.connectionStatus?.state}, rc=${client.connectionStatus?.returnCode}';
@@ -245,25 +275,31 @@ class GroupMqttService {
       final decoded = GroupCryptoService.decryptJson(rawStr, _roomCode);
       if (decoded == null) continue;
 
+      // Live (non-retained) deliveries are timestamped with the local receive time so
+      // freshness does not depend on the sender's phone clock. Retained messages replayed
+      // on subscribe may be arbitrarily old: keep the sender timestamp for those.
+      final bool isRetainedReplay = pubMsg.header?.retain == true;
+      final DateTime? receivedAt = isRetainedReplay ? null : DateTime.now();
+
       if (subPath == 'cfg') {
         final cfg = GroupRoomConfig.fromJson(decoded);
         if (!_configController.isClosed) {
-          _configController.add(cfg);
+          _configController.add(cfg.withReceivedAt(receivedAt));
         }
       } else if (subPath.startsWith('m/')) {
         final member = GroupMember.fromJson(decoded);
         if (member.memberId.isNotEmpty && !_memberController.isClosed) {
-          _memberController.add(member);
+          _memberController.add(member.withReceivedAt(receivedAt));
         }
       } else if (subPath == 'alert') {
         final alert = GroupAlert.fromJson(decoded);
         if (alert.id.isNotEmpty && !_alertController.isClosed) {
-          _alertController.add(alert);
+          _alertController.add(alert.withReceivedAt(receivedAt));
         }
       } else if (subPath == 'ptt') {
         final voice = GroupVoiceMessage.fromJson(decoded);
         if (voice.id.isNotEmpty && voice.audioBase64.isNotEmpty && !_voiceController.isClosed) {
-          _voiceController.add(voice);
+          _voiceController.add(voice.withReceivedAt(receivedAt));
         }
       } else if (subPath == 'route') {
         final route = GroupPlannedRoute.fromJson(decoded);
@@ -289,47 +325,73 @@ class GroupMqttService {
     } catch (_) {}
   }
 
-  /// Clears this member's retained presence on the broker RAM when leaving.
-  void clearMemberPresence(String memberId) {
-    if (!isConnected || _namespace.isEmpty) return;
+  /// Publishes a QoS 1 message and completes when the broker acknowledged it (PUBACK)
+  /// or after [timeout]. Lets leave/disband messages be awaited before [disconnect].
+  Future<bool> _publishAndWaitAck(
+    String topic,
+    MqttClientPayloadBuilder builder, {
+    required bool retain,
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
+    final client = _client;
+    if (client == null || !isConnected || _namespace.isEmpty) return false;
+    final completer = Completer<bool>();
+    StreamSubscription<MqttPublishMessage>? sub;
+    int msgId = -1;
     try {
-      final builder = MqttClientPayloadBuilder();
-      _client!.publishMessage(
-        '$_namespace/m/$memberId',
+      final published = client.published;
+      if (published != null) {
+        sub = published.listen((msg) {
+          if (msgId >= 0 &&
+              msg.variableHeader?.messageIdentifier == msgId &&
+              !completer.isCompleted) {
+            completer.complete(true);
+          }
+        });
+      }
+      msgId = client.publishMessage(
+        topic,
         MqttQos.atLeastOnce,
         builder.payload!,
-        retain: true,
+        retain: retain,
       );
-    } catch (_) {}
+      if (sub == null) {
+        // No ack stream available: give the socket a moment to flush.
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        return true;
+      }
+      return await completer.future.timeout(timeout, onTimeout: () => false);
+    } catch (_) {
+      return false;
+    } finally {
+      await sub?.cancel();
+    }
+  }
+
+  /// Clears this member's retained presence on the broker RAM when leaving.
+  Future<bool> clearMemberPresence(String memberId) {
+    return _publishAndWaitAck(
+      '$_namespace/m/$memberId',
+      MqttClientPayloadBuilder(),
+      retain: true,
+    );
   }
 
   /// Publishes encrypted room config (controlled by Host).
-  void publishRoomConfig(GroupRoomConfig config) {
-    if (!isConnected || _namespace.isEmpty) return;
-    try {
-      final cipher = GroupCryptoService.encryptJson(config.toJson(), _roomCode);
-      final builder = MqttClientPayloadBuilder()..addString(cipher);
-      _client!.publishMessage(
-        '$_namespace/cfg',
-        MqttQos.atLeastOnce,
-        builder.payload!,
-        retain: true,
-      );
-    } catch (_) {}
+  Future<bool> publishRoomConfig(GroupRoomConfig config) {
+    if (!isConnected || _namespace.isEmpty) return Future.value(false);
+    final cipher = GroupCryptoService.encryptJson(config.toJson(), _roomCode);
+    final builder = MqttClientPayloadBuilder()..addString(cipher);
+    return _publishAndWaitAck('$_namespace/cfg', builder, retain: true);
   }
 
   /// Clears room config retained message from broker RAM after disbanding.
-  void clearRoomConfig() {
-    if (!isConnected || _namespace.isEmpty) return;
-    try {
-      final builder = MqttClientPayloadBuilder();
-      _client!.publishMessage(
-        '$_namespace/cfg',
-        MqttQos.atLeastOnce,
-        builder.payload!,
-        retain: true,
-      );
-    } catch (_) {}
+  Future<bool> clearRoomConfig() {
+    return _publishAndWaitAck(
+      '$_namespace/cfg',
+      MqttClientPayloadBuilder(),
+      retain: true,
+    );
   }
 
   /// Broadcasts an encrypted one-tap alert (SOS, Fuel, Rest, Wait).
@@ -378,12 +440,16 @@ class GroupMqttService {
   }
 
   Future<void> disconnect() async {
-    await _updatesSub?.cancel();
+    _gen++;
+    final sub = _updatesSub;
+    final client = _client;
     _updatesSub = null;
-    try {
-      _client?.disconnect();
-    } catch (_) {}
     _client = null;
+    await sub?.cancel();
+    try {
+      client?.autoReconnect = false;
+      client?.disconnect();
+    } catch (_) {}
     if (!_connectionController.isClosed) {
       _connectionController.add(false);
     }

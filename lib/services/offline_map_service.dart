@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
+
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -71,7 +72,9 @@ class OfflineMapService {
     if (urlTemplate.contains('tile.openstreetmap.org')) return 'osm';
     if (urlTemplate.contains('arcgisonline.com')) return 'esri_satellite';
     if (urlTemplate.contains('opentopomap.org')) return 'topo';
-    if (urlTemplate.contains('openmap.vn') || urlTemplate.contains('ndamaps.vn')) return 'openmap_vn';
+    if (urlTemplate.contains('openmap.vn') ||
+        urlTemplate.contains('ndamaps.vn'))
+      return 'openmap_vn';
     return 'custom';
   }
 
@@ -103,7 +106,9 @@ class OfflineMapService {
     final n = 1 << zoom;
     final x = ((lng + 180.0) / 360.0 * n).floor().clamp(0, n - 1);
     final latRad = lat * pi / 180.0;
-    final y = ((1.0 - log(tan(latRad) + 1.0 / cos(latRad)) / pi) / 2.0 * n).floor().clamp(0, n - 1);
+    final y = ((1.0 - log(tan(latRad) + 1.0 / cos(latRad)) / pi) / 2.0 * n)
+        .floor()
+        .clamp(0, n - 1);
     return TileCoord(zoom, x, y);
   }
 
@@ -117,7 +122,8 @@ class OfflineMapService {
   }) {
     final double latDelta = radiusKm / 111.0;
     final double cosLat = cos(centerLat * pi / 180.0).abs();
-    final double lngDelta = radiusKm / (111.0 * (cosLat < 0.01 ? 0.01 : cosLat));
+    final double lngDelta =
+        radiusKm / (111.0 * (cosLat < 0.01 ? 0.01 : cosLat));
 
     final double north = (centerLat + latDelta).clamp(-85.0, 85.0);
     final double south = (centerLat - latDelta).clamp(-85.0, 85.0);
@@ -190,75 +196,82 @@ class OfflineMapService {
     int completed = 0;
     int failed = 0;
     final total = tiles.length;
+    // try/finally: cancelling the stream subscription ends this generator at a
+    // `yield`, and without finally `_isDownloading` stayed true forever.
+    try {
+      yield OfflineDownloadProgress(
+        total: total,
+        completed: 0,
+        failed: 0,
+        currentTileInfo: 'Bắt đầu tải bản đồ ($sourceId)...',
+      );
 
-    yield OfflineDownloadProgress(
-      total: total,
-      completed: 0,
-      failed: 0,
-      currentTileInfo: 'Bắt đầu tải bản đồ ($sourceId)...',
-    );
-
-    // Batch download with concurrency
-    for (int i = 0; i < tiles.length; i += concurrency) {
-      if (_cancelRequested) {
-        break;
-      }
-
-      final batch = tiles.sublist(i, min(i + concurrency, tiles.length));
-      final futures = batch.map((coord) async {
-        final file = File(p.join(sourceDir.path, '${coord.z}_${coord.x}_${coord.y}.png'));
-        if (await file.exists() && await file.length() > 500) {
-          return true; // Already cached
+      // Batch download with concurrency
+      for (int i = 0; i < tiles.length; i += concurrency) {
+        if (_cancelRequested) {
+          break;
         }
 
-        final urlStr = tileUrlTemplate
-            .replaceAll('{z}', coord.z.toString())
-            .replaceAll('{x}', coord.x.toString())
-            .replaceAll('{y}', coord.y.toString());
-
-        try {
-          final res = await client.get(
-            Uri.parse(urlStr),
-            headers: {
-              'User-Agent': compliantUserAgent,
-            },
-          ).timeout(const Duration(seconds: 8));
-
-          if (res.statusCode == 200 && res.bodyBytes.length > 500) {
-            await file.writeAsBytes(res.bodyBytes);
-            return true;
+        final batch = tiles.sublist(i, min(i + concurrency, tiles.length));
+        final futures = batch.map((coord) async {
+          final file = File(
+            p.join(sourceDir.path, '${coord.z}_${coord.x}_${coord.y}.png'),
+          );
+          if (await file.exists() && await file.length() > 500) {
+            return true; // Already cached
           }
-        } catch (_) {}
-        return false;
-      });
 
-      final results = await Future.wait(futures);
-      for (final success in results) {
-        if (success) {
-          completed++;
-        } else {
-          failed++;
+          final urlStr = tileUrlTemplate
+              .replaceAll('{z}', coord.z.toString())
+              .replaceAll('{x}', coord.x.toString())
+              .replaceAll('{y}', coord.y.toString());
+
+          try {
+            final res = await client
+                .get(
+                  Uri.parse(urlStr),
+                  headers: {'User-Agent': compliantUserAgent},
+                )
+                .timeout(const Duration(seconds: 8));
+
+            if (res.statusCode == 200 && res.bodyBytes.length > 500) {
+              await file.writeAsBytes(res.bodyBytes);
+              return true;
+            }
+          } catch (_) {}
+          return false;
+        });
+
+        final results = await Future.wait(futures);
+        for (final success in results) {
+          if (success) {
+            completed++;
+          } else {
+            failed++;
+          }
         }
+
+        yield OfflineDownloadProgress(
+          total: total,
+          completed: completed,
+          failed: failed,
+          currentTileInfo: 'Đã tải ô $completed / $total...',
+        );
       }
 
       yield OfflineDownloadProgress(
         total: total,
         completed: completed,
         failed: failed,
-        currentTileInfo: 'Đã tải ô $completed / $total...',
+        isFinished: true,
+        currentTileInfo: _cancelRequested
+            ? 'Đã dừng tải.'
+            : 'Hoàn tất tải $completed ô bản đồ!',
       );
+    } finally {
+      client.close();
+      _isDownloading = false;
     }
-
-    client.close();
-    _isDownloading = false;
-
-    yield OfflineDownloadProgress(
-      total: total,
-      completed: completed,
-      failed: failed,
-      isFinished: true,
-      currentTileInfo: _cancelRequested ? 'Đã dừng tải.' : 'Hoàn tất tải $completed ô bản đồ!',
-    );
   }
 
   /// Get storage stats: number of cached tiles & total size in bytes

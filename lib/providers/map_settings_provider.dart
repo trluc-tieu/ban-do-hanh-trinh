@@ -6,7 +6,54 @@ import '../models/vehicle_type.dart';
 import '../services/goong_service.dart';
 import '../services/openmap_service.dart';
 
+/// Settings needed to (re)start background auto-tracking without the UI,
+/// read straight from SharedPreferences (same keys as [MapSettingsProvider]).
+class BackgroundTrackingPrefs {
+  final bool enabled;
+  final double minSpeedKmh;
+  final int minRangeMeters;
+  final bool autoStop;
+  final int autoStopMinutes;
+  final int distanceFilter;
+  final VehicleType vehicleType;
+  final double? homeLat;
+  final double? homeLng;
+  final int homeRadiusMeters;
+
+  const BackgroundTrackingPrefs({
+    required this.enabled,
+    required this.minSpeedKmh,
+    required this.minRangeMeters,
+    required this.autoStop,
+    required this.autoStopMinutes,
+    required this.distanceFilter,
+    required this.vehicleType,
+    required this.homeLat,
+    required this.homeLng,
+    required this.homeRadiusMeters,
+  });
+}
+
 class MapSettingsProvider with ChangeNotifier {
+  /// Loads background auto-tracking related settings directly from disk, so
+  /// TrackingProvider can resume monitoring as soon as the process starts,
+  /// before any screen has been built.
+  static Future<BackgroundTrackingPrefs> loadBackgroundTrackingPrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    return BackgroundTrackingPrefs(
+      enabled: prefs.getBool('background_auto_track') ?? false,
+      minSpeedKmh: prefs.getDouble('auto_track_min_speed_kmh') ?? 12.0,
+      minRangeMeters: prefs.getInt('auto_track_min_range_m') ?? 150,
+      autoStop: prefs.getBool('auto_stop_stationary') ?? true,
+      autoStopMinutes: prefs.getInt('auto_stop_stationary_mins') ?? 15,
+      distanceFilter: prefs.getInt('distance_filter') ?? 5,
+      vehicleType: VehicleTypeInfo.fromIndex(prefs.getInt('vehicle_type_index')),
+      homeLat: prefs.getDouble('home_lat'),
+      homeLng: prefs.getDouble('home_lng'),
+      homeRadiusMeters: prefs.getInt('home_radius_m') ?? 50,
+    );
+  }
+
   MapEngineProvider _activeEngine = MapEngineProvider.google;
   MapStyleType _mapStyle = MapStyleType.googleStreets; // Default to crisp Vietnamese Google Maps
   String _googleApiKey = '';
@@ -43,6 +90,11 @@ class MapSettingsProvider with ChangeNotifier {
   bool _mqttUseTls = true;
   String _mqttUsername = '';
   String _mqttPassword = '';
+
+  bool _isLoaded = false;
+
+  /// True once settings have been read from disk (defaults before that).
+  bool get isLoaded => _isLoaded;
 
   String get githubUpdateToken => _githubUpdateToken;
   String get mqttHost => _mqttHost;
@@ -142,9 +194,9 @@ class MapSettingsProvider with ChangeNotifier {
       OpenMapService().setApiKey(_openmapApiKey);
       OpenMapService().setDomain(_openmapDomain);
       OpenMapService().setCustomTileUrl(_openmapCustomTileUrl);
-
-      notifyListeners();
     } catch (_) {}
+    _isLoaded = true;
+    notifyListeners();
   }
 
   Future<void> setActiveEngine(MapEngineProvider engine) async {

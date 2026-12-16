@@ -19,11 +19,16 @@ class GroupCryptoService {
 
   static const String _alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
+  /// Length of every generated room code (unchanged since v1.2.0; joining requires exactly this).
+  /// Note: 6 chars of a 32-symbol alphabet = 30 bits; the code is also the key material, so
+  /// it must not shrink. Changing it would break interop with older app versions.
+  static const int roomCodeLength = 6;
+
   /// Generates an easy-to-read 6-character room code (excludes ambiguous 0/O/1/I).
   static String generateRoomCode([Random? random]) {
     final rng = random ?? Random.secure();
     final buf = StringBuffer();
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < roomCodeLength; i++) {
       buf.write(_alphabet[rng.nextInt(_alphabet.length)]);
     }
     return buf.toString();

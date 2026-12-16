@@ -1,10 +1,61 @@
 import 'dart:collection';
+import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:latlong2/latlong.dart';
 import '../models/province_stats.dart';
 import '../models/track_point.dart';
 import '../models/trip.dart';
 import 'location_service.dart';
+
+/// Packs a route into a flat `[lat0, lng0, lat1, lng1, ...]` list: cheap to
+/// send to a background isolate (typed data, no per-point objects).
+Float64List _packCoords(List<TrackPoint> points) {
+  final out = Float64List(points.length * 2);
+  for (int i = 0; i < points.length; i++) {
+    out[i * 2] = points[i].latitude;
+    out[i * 2 + 1] = points[i].longitude;
+  }
+  return out;
+}
+
+final DateTime _epoch = DateTime.fromMillisecondsSinceEpoch(0);
+
+List<TrackPoint> _unpackCoords(Float64List coords, {String tripId = ''}) {
+  final n = coords.length ~/ 2;
+  return List<TrackPoint>.generate(
+    n,
+    (i) => TrackPoint(
+      tripId: tripId,
+      latitude: coords[i * 2],
+      longitude: coords[i * 2 + 1],
+      timestamp: _epoch,
+    ),
+    growable: false,
+  );
+}
+
+/// Minimal sendable description of a trip for [ExplorationCalculator.computeSummaryAsync].
+class _PackedTrip {
+  final String id;
+  final String title;
+  final int startMicros;
+  final double totalDistance;
+  final String? startAddress;
+  final String? endAddress;
+  final Float64List coords;
+
+  const _PackedTrip({
+    required this.id,
+    required this.title,
+    required this.startMicros,
+    required this.totalDistance,
+    required this.startAddress,
+    required this.endAddress,
+    required this.coords,
+  });
+}
 
 class _IndexedSeg {
   final double aLat;
@@ -384,6 +435,38 @@ class LiveExplorationTracker {
     }
   }
 
+  /// Builds a tracker seeded with [priorRoutes] on a background isolate so
+  /// starting a recording never blocks the UI thread on a large history.
+  /// Falls back to seeding synchronously if isolates are unavailable.
+  static Future<LiveExplorationTracker> seededInBackground(
+    Map<String, List<TrackPoint>> priorRoutes, {
+    String? excludeTripId,
+  }) async {
+    final packed = <String, Float64List>{};
+    for (final entry in priorRoutes.entries) {
+      if (entry.key == excludeTripId || entry.value.length < 2) continue;
+      packed[entry.key] = _packCoords(entry.value);
+    }
+    if (packed.isEmpty) return LiveExplorationTracker();
+    try {
+      return await _seedPackedInIsolate(packed);
+    } catch (e) {
+      debugPrint('Background seeding failed, seeding on UI isolate: $e');
+      return LiveExplorationTracker()..seedFromRoutes(priorRoutes, excludeTripId: excludeTripId);
+    }
+  }
+
+  // Kept as a separate function so the isolate closure captures only [packed].
+  static Future<LiveExplorationTracker> _seedPackedInIsolate(Map<String, Float64List> packed) {
+    return Isolate.run(() {
+      final tracker = LiveExplorationTracker();
+      for (final coords in packed.values) {
+        tracker._index.addTripPoints(_unpackCoords(coords));
+      }
+      return tracker;
+    });
+  }
+
   /// Feeds the next recorded GPS point and returns updated unique new meters.
   double addPoint(double lat, double lng) {
     if (_lastLat == null || _lastLng == null) {
@@ -448,6 +531,64 @@ class LiveExplorationTracker {
 /// High-level exploration analytics helper across a user's trip collection.
 class ExplorationCalculator {
   ExplorationCalculator._();
+
+  /// Same as [computeSummary] but runs on a background isolate so loading a
+  /// large history never freezes the UI. Only plain coordinates and a few trip
+  /// fields are sent across (typed lists + strings). Falls back to the
+  /// synchronous computation if the isolate cannot be spawned.
+  static Future<ExplorationSummary> computeSummaryAsync(
+    List<Trip> trips,
+    Map<String, List<TrackPoint>> routesByTripId, {
+    double toleranceMeters = ExplorationIndex.defaultToleranceMeters,
+  }) async {
+    if (trips.isEmpty) {
+      return computeSummary(trips, routesByTripId, toleranceMeters: toleranceMeters);
+    }
+    final packed = <_PackedTrip>[];
+    for (final trip in trips) {
+      final pts = (routesByTripId[trip.id]?.isNotEmpty == true)
+          ? routesByTripId[trip.id]!
+          : trip.points;
+      packed.add(_PackedTrip(
+        id: trip.id,
+        title: trip.title,
+        startMicros: trip.startTime.microsecondsSinceEpoch,
+        totalDistance: trip.totalDistance,
+        startAddress: trip.startAddress,
+        endAddress: trip.endAddress,
+        coords: _packCoords(pts),
+      ));
+    }
+    try {
+      return await _computePackedInIsolate(packed, toleranceMeters);
+    } catch (e) {
+      debugPrint('Background exploration summary failed, computing on UI isolate: $e');
+      return computeSummary(trips, routesByTripId, toleranceMeters: toleranceMeters);
+    }
+  }
+
+  // Separate function so the isolate closure captures only the packed data.
+  static Future<ExplorationSummary> _computePackedInIsolate(
+    List<_PackedTrip> packed,
+    double toleranceMeters,
+  ) {
+    return Isolate.run(() {
+      final trips = <Trip>[];
+      final routes = <String, List<TrackPoint>>{};
+      for (final p in packed) {
+        trips.add(Trip(
+          id: p.id,
+          title: p.title,
+          startTime: DateTime.fromMicrosecondsSinceEpoch(p.startMicros),
+          totalDistance: p.totalDistance,
+          startAddress: p.startAddress,
+          endAddress: p.endAddress,
+        ));
+        routes[p.id] = _unpackCoords(p.coords, tripId: p.id);
+      }
+      return computeSummary(trips, routes, toleranceMeters: toleranceMeters);
+    });
+  }
 
   /// Computes deduplicated exploration metrics chronologically across [trips].
   static ExplorationSummary computeSummary(

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_map_vector_tiles/flutter_map_vector_tiles.dart' as vt;
+import 'package:http/http.dart' as http;
+import 'package:http/retry.dart';
 import '../providers/map_settings_provider.dart';
 import '../services/goong_service.dart';
 import '../services/openmap_service.dart';
@@ -15,8 +17,27 @@ mixin VectorMapStyleMixin<T extends StatefulWidget> on State<T> {
   String? _activeVectorConfigSig;
   int _vectorLoadEpoch = 0;
 
+  /// One raster tile provider per map widget, reused across builds. Creating a
+  /// new provider on every build leaked an HttpClient each time, because
+  /// flutter_map's TileLayer only disposes the provider it was last built with.
+  /// The HTTP client is owned here (not by the provider), so TileLayer.dispose()
+  /// on the cached provider never closes it; it is closed in [dispose].
+  http.Client? _tileHttpClient;
+  SmartTileProvider? _smartTileProvider;
+
+  SmartTileProvider get _rasterTileProvider {
+    final client = _tileHttpClient ??= RetryClient(http.Client());
+    return _smartTileProvider ??= SmartTileProvider(httpClient: client);
+  }
+
   @override
   void dispose() {
+    _smartTileProvider = null;
+    final client = _tileHttpClient;
+    _tileHttpClient = null;
+    // Child TileLayer (which disposes the provider) is unmounted before this
+    // State, so the client is no longer in use.
+    client?.close();
     _vectorLoadEpoch++;
     final toDispose = vectorStyle;
     vectorStyle = null;
@@ -133,7 +154,7 @@ mixin VectorMapStyleMixin<T extends StatefulWidget> on State<T> {
         urlTemplate: settings.tileUrl,
         userAgentPackageName: 'trluc.top.ban_do_hanh_trinh',
         maxZoom: 19,
-        tileProvider: SmartTileProvider(),
+        tileProvider: _rasterTileProvider,
         errorTileCallback: (tile, error, stackTrace) => onRasterTileError(),
       ),
     ];

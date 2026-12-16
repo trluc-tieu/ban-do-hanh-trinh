@@ -98,7 +98,13 @@ class GroupMember {
   final double speedKmh;
   final double? heading;
   final int? batteryPercent;
+  /// Sender-side timestamp (sender's clock, may be skewed).
   final DateTime lastUpdated;
+
+  /// Local-clock time this update reached the relay/broker (ntfy server time mapped to
+  /// the local clock, or local receive time). Not serialized. Used for freshness so a
+  /// rider whose phone clock is behind is not shown as permanently "lost".
+  final DateTime? receivedAt;
 
   const GroupMember({
     required this.memberId,
@@ -113,22 +119,43 @@ class GroupMember {
     this.heading,
     this.batteryPercent,
     required this.lastUpdated,
+    this.receivedAt,
   });
 
   Color get color => Color(colorValue);
 
   bool get hasValidLocation => latitude != 0.0 || longitude != 0.0;
 
+  /// Reference time for freshness checks: local receive time when known,
+  /// otherwise the sender's own timestamp.
+  DateTime get freshnessTime => receivedAt ?? lastUpdated;
+
   /// True when the member reported a GPS heartbeat within the last 2 minutes.
   bool isSignalFresh([DateTime? now]) {
     final ref = now ?? DateTime.now();
-    return ref.difference(lastUpdated).inSeconds <= 120;
+    return ref.difference(freshnessTime).inSeconds <= 120;
   }
 
   int secondsSinceUpdate([DateTime? now]) {
     final ref = now ?? DateTime.now();
-    return ref.difference(lastUpdated).inSeconds.clamp(0, 86400);
+    return ref.difference(freshnessTime).inSeconds.clamp(0, 86400);
   }
+
+  GroupMember withReceivedAt(DateTime? time) => GroupMember(
+        memberId: memberId,
+        displayName: displayName,
+        phoneNumber: phoneNumber,
+        isHost: isHost,
+        vehicleType: vehicleType,
+        colorValue: colorValue,
+        latitude: latitude,
+        longitude: longitude,
+        speedKmh: speedKmh,
+        heading: heading,
+        batteryPercent: batteryPercent,
+        lastUpdated: lastUpdated,
+        receivedAt: time,
+      );
 
   Map<String, dynamic> toJson() => {
         'id': memberId,
@@ -177,6 +204,9 @@ class GroupAlert {
   final double longitude;
   final DateTime timestamp;
 
+  /// Local-clock time the alert reached the relay/broker (not serialized).
+  final DateTime? receivedAt;
+
   const GroupAlert({
     required this.id,
     required this.senderId,
@@ -187,7 +217,24 @@ class GroupAlert {
     required this.latitude,
     required this.longitude,
     required this.timestamp,
+    this.receivedAt,
   });
+
+  /// Reference time for staleness checks (receive time when known).
+  DateTime get freshnessTime => receivedAt ?? timestamp;
+
+  GroupAlert withReceivedAt(DateTime? time) => GroupAlert(
+        id: id,
+        senderId: senderId,
+        senderName: senderName,
+        senderPhone: senderPhone,
+        type: type,
+        note: note,
+        latitude: latitude,
+        longitude: longitude,
+        timestamp: timestamp,
+        receivedAt: time,
+      );
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -227,6 +274,9 @@ class GroupVoiceMessage {
   final int durationMs;
   final DateTime timestamp;
 
+  /// Local-clock time the clip reached the relay/broker (not serialized).
+  final DateTime? receivedAt;
+
   const GroupVoiceMessage({
     required this.id,
     required this.senderId,
@@ -234,7 +284,21 @@ class GroupVoiceMessage {
     required this.audioBase64,
     required this.durationMs,
     required this.timestamp,
+    this.receivedAt,
   });
+
+  /// Reference time for staleness checks (receive time when known).
+  DateTime get freshnessTime => receivedAt ?? timestamp;
+
+  GroupVoiceMessage withReceivedAt(DateTime? time) => GroupVoiceMessage(
+        id: id,
+        senderId: senderId,
+        senderName: senderName,
+        audioBase64: audioBase64,
+        durationMs: durationMs,
+        timestamp: timestamp,
+        receivedAt: time,
+      );
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -385,6 +449,9 @@ class GroupRoomConfig {
   final bool disbanded;
   final DateTime updatedAt;
 
+  /// Local-clock time the config reached the relay/broker (not serialized).
+  final DateTime? receivedAt;
+
   const GroupRoomConfig({
     required this.roomCode,
     required this.hostId,
@@ -392,7 +459,18 @@ class GroupRoomConfig {
     this.separationAlertMeters = 1500.0,
     this.disbanded = false,
     required this.updatedAt,
+    this.receivedAt,
   });
+
+  GroupRoomConfig withReceivedAt(DateTime? time) => GroupRoomConfig(
+        roomCode: roomCode,
+        hostId: hostId,
+        hostName: hostName,
+        separationAlertMeters: separationAlertMeters,
+        disbanded: disbanded,
+        updatedAt: updatedAt,
+        receivedAt: time,
+      );
 
   Map<String, dynamic> toJson() => {
         'code': roomCode,

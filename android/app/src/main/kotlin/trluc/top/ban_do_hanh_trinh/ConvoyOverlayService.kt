@@ -1,5 +1,6 @@
 package trluc.top.ban_do_hanh_trinh
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -45,6 +47,9 @@ class ConvoyOverlayService : Service() {
 
         const val ACTION_START = "trluc.top.ban_do_hanh_trinh.OVERLAY_START"
         const val ACTION_STOP = "trluc.top.ban_do_hanh_trinh.OVERLAY_STOP"
+
+        private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L // 1h safety cap per renewal
+        private const val WAKE_LOCK_RENEW_MS = 30 * 60 * 1000L // renew every 30 min
 
         var onActionCallback: ((String, String?) -> Unit)? = null
         private var instance: ConvoyOverlayService? = null
@@ -129,6 +134,7 @@ class ConvoyOverlayService : Service() {
             return START_NOT_STICKY
         }
         isRunning = true
+        if (wakeLock?.isHeld != true) acquireWakeLock()
         startForegroundCompat()
         refreshUiOnMain()
         return START_NOT_STICKY
@@ -166,28 +172,106 @@ class ConvoyOverlayService : Service() {
         }
     }
 
+    /**
+     * The wake lock is acquired with a 1h safety timeout (so a crashed/leaked service never
+     * drains the battery forever) and renewed every 30 min while the convoy session runs.
+     * Previously it was acquired once for 6h in onCreate and silently expired on long rides.
+     */
+    private val wakeLockRenewRunnable = object : Runnable {
+        override fun run() {
+            if (!isRunning) return
+            acquireWakeLock() // re-extends the timeout and schedules the next renewal
+        }
+    }
+
     private fun acquireWakeLock() {
         try {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "BanDoHanhTrinh:ConvoyWakeLock"
-            ).apply {
-                setReferenceCounted(false)
-                acquire(6 * 60 * 60 * 1000L) // up to 6 hours safety cap
-            }
+            val lock = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                .newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "BanDoHanhTrinh:ConvoyWakeLock"
+                ).apply { setReferenceCounted(false) }
+            wakeLock = lock
+            // Non reference-counted: re-acquiring just extends the timeout.
+            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
         } catch (_: Exception) {}
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
+        mainHandler.postDelayed(wakeLockRenewRunnable, WAKE_LOCK_RENEW_MS)
     }
 
     private fun releaseWakeLock() {
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {}
         wakeLock = null
     }
 
+    private fun hasPermission(permission: String): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    /**
+     * Android 14+ throws SecurityException when startForeground() requests a
+     * location/microphone type whose runtime permission is not granted, which would
+     * crash the whole app. Only request the types we are actually allowed to use.
+     */
+    private fun allowedForegroundTypes(): Int {
+        var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        if (hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) ||
+            hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+        ) {
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            hasPermission(Manifest.permission.RECORD_AUDIO)
+        ) {
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+        return types
+    }
+
+    /** Refreshes the ongoing notification text without re-entering startForeground(). */
+    private fun updateNotification() {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, buildNotification(nm))
+        } catch (_: Exception) {}
+    }
+
     private fun startForegroundCompat() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notification = buildNotification(nm)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notification, allowedForegroundTypes())
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        } catch (e: Exception) {
+            // Fall back to the least-privileged type instead of crashing the process.
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIF_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+                } else {
+                    startForeground(NOTIF_ID, notification)
+                }
+            } catch (_: Exception) {
+                isRunning = false
+                stopSelf()
+            }
+        }
+    }
+
+    private fun buildNotification(nm: NotificationManager): Notification {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
@@ -217,24 +301,13 @@ class ConvoyOverlayService : Service() {
         }
 
         val roomLabel = if (roomCode.isNotEmpty()) "Phòng $roomCode" else "Đang kết nối"
-        val notification = builder
+        return builder
             .setContentTitle("Bản Đồ Hành Trình • Đi Theo Đoàn ($roomLabel)")
             .setContentText("Giữ kết nối, nhận cảnh báo & phát bộ đàm ngay cả khi tắt màn hình")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .build()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
-        } else {
-            startForeground(NOTIF_ID, notification)
-        }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -262,7 +335,9 @@ class ConvoyOverlayService : Service() {
                 removeAllOverlayViews()
                 return@post
             }
-            startForegroundCompat()
+            // Never call startForeground() here: this runs when the app goes to the
+            // background, where Android 14+ forbids (re)starting location/mic FGS types.
+            updateNotification()
             if (appInForeground || !bubbleVisible || !canDrawOverlay()) {
                 removeAllOverlayViews()
                 return@post

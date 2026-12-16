@@ -20,6 +20,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import trluc.top.ban_do_hanh_trinh.car.CarBridge
 
 class MainActivity : FlutterActivity() {
     private var compassHandler: CompassStreamHandler? = null
@@ -53,9 +54,15 @@ class MainActivity : FlutterActivity() {
                         Thread {
                             val frameDir = File(frameDirPath)
                             val outputFile = File(outputPath)
-                            val success = StoryVideoEncoder.encodeFramesToMp4(
-                                frameDir, frameCount, width, height, fps, outputFile, audioTheme
-                            )
+                            // Catch Throwable: an OutOfMemoryError on this worker thread
+                            // would otherwise kill the whole app process.
+                            val success = try {
+                                StoryVideoEncoder.encodeFramesToMp4(
+                                    frameDir, frameCount, width, height, fps, outputFile, audioTheme
+                                )
+                            } catch (_: Throwable) {
+                                false
+                            }
                             runOnUiThread {
                                 if (success && outputFile.exists()) {
                                     result.success(outputFile.absolutePath)
@@ -78,7 +85,11 @@ class MainActivity : FlutterActivity() {
 
                         Thread {
                             val file = File(filePath)
-                            val uri = StoryVideoEncoder.saveMediaToGallery(applicationContext, file, isVideo, title)
+                            val uri = try {
+                                StoryVideoEncoder.saveMediaToGallery(applicationContext, file, isVideo, title)
+                            } catch (_: Throwable) {
+                                null
+                            }
                             runOnUiThread {
                                 result.success(uri)
                             }
@@ -134,9 +145,14 @@ class MainActivity : FlutterActivity() {
                             result.success(false)
                             return@setMethodCallHandler
                         }
+                        // Reply exactly once: a second reply throws IllegalStateException
+                        // ("Reply already submitted") and crashes the app.
+                        val replied = java.util.concurrent.atomic.AtomicBoolean(false)
                         GroupAudioHelper.playAudioBytes(applicationContext, bytes) {
-                            runOnUiThread {
-                                result.success(true)
+                            if (replied.compareAndSet(false, true)) {
+                                runOnUiThread {
+                                    result.success(true)
+                                }
                             }
                         }
                     }
@@ -206,12 +222,17 @@ class MainActivity : FlutterActivity() {
                     val svcIntent = Intent(applicationContext, ConvoyOverlayService::class.java).apply {
                         action = ConvoyOverlayService.ACTION_START
                     }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        startForegroundService(svcIntent)
-                    } else {
-                        startService(svcIntent)
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            startForegroundService(svcIntent)
+                        } else {
+                            startService(svcIntent)
+                        }
+                        result.success(true)
+                    } catch (e: Exception) {
+                        // e.g. ForegroundServiceStartNotAllowedException when called from background
+                        result.error("FGS_START_FAILED", e.message, null)
                     }
-                    result.success(true)
                 }
 
                 "updateOverlayState" -> {
@@ -237,6 +258,22 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
+                else -> result.notImplemented()
+            }
+        }
+
+        val carChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "trluc.top/android_auto")
+        CarBridge.actionHandler = { action, arg ->
+            carChannel.invokeMethod("onCarAction", mapOf("action" to action, "arg" to arg))
+        }
+        CarBridge.setAttached(true)
+        carChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "updateState" -> {
+                    val map = call.arguments as? Map<*, *>
+                    if (map != null) CarBridge.updateFromFlutter(map)
+                    result.success(true)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -389,6 +426,13 @@ class MainActivity : FlutterActivity() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(installIntent)
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        // The Flutter engine dies with this activity: tell Android Auto screens.
+        CarBridge.actionHandler = null
+        CarBridge.setAttached(false)
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 
     override fun onDestroy() {

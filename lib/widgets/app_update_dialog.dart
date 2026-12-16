@@ -21,10 +21,18 @@ class AppUpdateDialog {
   }) async {
     final settings = Provider.of<MapSettingsProvider>(context, listen: false);
 
+    // Push the loading dialog as an explicit route so exactly this route is
+    // removed afterwards (a blind rootNavigator.pop() could close whatever is
+    // on top, and was skipped entirely when the caller unmounted).
+    NavigatorState? loadingNavigator;
+    DialogRoute<void>? loadingRoute;
     if (!silentIfUpToDate) {
-      showDialog<void>(
+      final navigator = Navigator.of(context, rootNavigator: true);
+      loadingNavigator = navigator;
+      loadingRoute = DialogRoute<void>(
         context: context,
         barrierDismissible: false,
+        themes: InheritedTheme.capture(from: context, to: navigator.context),
         builder: (ctx) => PopScope(
           canPop: false,
           child: AlertDialog(
@@ -51,16 +59,19 @@ class AppUpdateDialog {
           ),
         ),
       );
+      navigator.push(loadingRoute);
     }
 
-    final result = await AppUpdateService().checkForUpdate(
-      githubToken: settings.githubUpdateToken,
-    );
+    final AppUpdateCheckResult result;
+    try {
+      result = await AppUpdateService().checkForUpdate(
+        githubToken: settings.githubUpdateToken,
+      );
+    } finally {
+      _closeRoute(loadingNavigator, loadingRoute);
+    }
 
     if (!context.mounted) return;
-    if (!silentIfUpToDate) {
-      Navigator.of(context, rootNavigator: true).pop();
-    }
 
     if (!result.success) {
       if (silentIfUpToDate) return;
@@ -117,77 +128,123 @@ class AppUpdateDialog {
     );
   }
 
+  /// Removes [route] (and only it) from [navigator] if it is still there.
+  static void _closeRoute(NavigatorState? navigator, Route<dynamic>? route) {
+    if (navigator == null || route == null) return;
+    if (!navigator.mounted || !route.isActive) return;
+    if (route.isCurrent) {
+      navigator.pop();
+    } else {
+      navigator.removeRoute(route);
+    }
+  }
+
   static Future<void> _showPrivateRepoTokenDialog(
     BuildContext context,
     AppUpdateCheckResult result,
   ) async {
-    final settings = Provider.of<MapSettingsProvider>(context, listen: false);
-    final controller = TextEditingController(text: settings.githubUpdateToken);
-
+    // The TextEditingController lives in the dialog's State and is disposed
+    // when the route is really gone (after its exit animation), not right
+    // after showDialog's future completes.
     final shouldRecheck = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        title: const Row(
+      builder: (ctx) => _PrivateRepoTokenDialog(result: result),
+    );
+
+    if (shouldRecheck == true && context.mounted) {
+      await checkAndPrompt(context);
+    }
+  }
+}
+
+class _PrivateRepoTokenDialog extends StatefulWidget {
+  final AppUpdateCheckResult result;
+
+  const _PrivateRepoTokenDialog({required this.result});
+
+  @override
+  State<_PrivateRepoTokenDialog> createState() => _PrivateRepoTokenDialogState();
+}
+
+class _PrivateRepoTokenDialogState extends State<_PrivateRepoTokenDialog> {
+  late final MapSettingsProvider _settings;
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _settings = Provider.of<MapSettingsProvider>(context, listen: false);
+    _controller = TextEditingController(text: _settings.githubUpdateToken);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final result = widget.result;
+    final settings = _settings;
+    final controller = _controller;
+    final ctx = context;
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      title: const Row(
+        children: [
+          Icon(Icons.lock_outline_rounded, color: Colors.orange, size: 24),
+          SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Kho cập nhật Riêng tư',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+            ),
+          ),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(Icons.lock_outline_rounded, color: Colors.orange, size: 24),
-            SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                'Kho cập nhật Riêng tư',
-                style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+            Text(
+              result.errorMessage ??
+                  'Kho GitHub đang ở chế độ Riêng tư (Private). Nhập GitHub Personal Access Token (quyền Contents: Read-only) một lần duy nhất để tự động kiểm tra và tải APK.',
+              style: const TextStyle(fontSize: 13, height: 1.4),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: controller,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'GitHub Token (ghp_... / github_pat_...)',
+                hintText: 'Dán token quyền Read-only Contents',
+                prefixIcon: Icon(Icons.key_rounded),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.all(Radius.circular(12)),
+                ),
               ),
             ),
           ],
         ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                result.errorMessage ??
-                    'Kho GitHub đang ở chế độ Riêng tư (Private). Nhập GitHub Personal Access Token (quyền Contents: Read-only) một lần duy nhất để tự động kiểm tra và tải APK.',
-                style: const TextStyle(fontSize: 13, height: 1.4),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: controller,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: 'GitHub Token (ghp_... / github_pat_...)',
-                  hintText: 'Dán token quyền Read-only Contents',
-                  prefixIcon: Icon(Icons.key_rounded),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.all(Radius.circular(12)),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Đóng'),
-          ),
-          FilledButton.icon(
-            style: FilledButton.styleFrom(backgroundColor: AppTheme.primary),
-            icon: const Icon(Icons.refresh_rounded, size: 18),
-            label: const Text('Lưu & Kiểm tra lại'),
-            onPressed: () async {
-              await settings.setGithubUpdateToken(controller.text.trim());
-              if (ctx.mounted) Navigator.pop(ctx, true);
-            },
-          ),
-        ],
       ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('Đóng'),
+        ),
+        FilledButton.icon(
+          style: FilledButton.styleFrom(backgroundColor: AppTheme.primary),
+          icon: const Icon(Icons.refresh_rounded, size: 18),
+          label: const Text('Lưu & Kiểm tra lại'),
+          onPressed: () async {
+            await settings.setGithubUpdateToken(controller.text.trim());
+            if (ctx.mounted) Navigator.pop(ctx, true);
+          },
+        ),
+      ],
     );
-
-    controller.dispose();
-    if (shouldRecheck == true && context.mounted) {
-      await checkAndPrompt(context);
-    }
   }
 }
 
@@ -260,8 +317,12 @@ class _UpdateAvailablePromptDialogState extends State<_UpdateAvailablePromptDial
       });
 
       await _triggerInstall(apkFile.path);
+    } on AppUpdateCancelledException {
+      if (!mounted) return;
+      setState(() => _isDownloading = false);
     } catch (e) {
       if (!mounted) return;
+      // _isDownloading=false re-enables back/"Để sau" so a failure never traps the user.
       setState(() {
         _isDownloading = false;
         _errorText = e.toString().replaceFirst('Exception: ', '');
@@ -432,7 +493,10 @@ class _UpdateAvailablePromptDialogState extends State<_UpdateAvailablePromptDial
           if (_isDownloading)
             TextButton(
               onPressed: () {
+                // Cancellation aborts the request immediately; close the dialog
+                // right away instead of waiting for the next (maybe never) chunk.
                 _cancelToken?.cancel();
+                Navigator.pop(context);
               },
               child: const Text('Huỷ tải', style: TextStyle(color: Colors.redAccent)),
             )

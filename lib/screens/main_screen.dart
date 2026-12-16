@@ -45,6 +45,11 @@ class _MainScreenState extends State<MainScreen> {
       tripProvider.refreshAll();
     };
 
+    // Before settings are read from disk every value is a default
+    // (backgroundAutoTrack = false): pushing that would stop the monitor that
+    // TrackingProvider already resumed at process start.
+    if (!settings.isLoaded) return;
+
     final sig = [
       settings.backgroundAutoTrack,
       settings.autoTrackMinSpeedKmh,
@@ -64,6 +69,8 @@ class _MainScreenState extends State<MainScreen> {
       _lastSyncSignature = sig;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
+        // Safe to call repeatedly: TrackingProvider shares one in-flight GPS
+        // stream start, and errors are contained here.
         tracking.configureBackgroundMonitoring(
           enabled: settings.backgroundAutoTrack,
           minSpeedKmh: settings.autoTrackMinSpeedKmh,
@@ -77,7 +84,9 @@ class _MainScreenState extends State<MainScreen> {
           homeRadiusMeters: settings.homeRadiusMeters,
           pinnedPlaces: tripProvider.pinnedPlaces,
           priorRoutes: tripProvider.allExplorationRoutes,
-        );
+        ).catchError((Object e) {
+          debugPrint('configureBackgroundMonitoring failed: $e');
+        });
       });
     }
   }

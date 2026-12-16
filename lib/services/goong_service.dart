@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import '../models/province_stats.dart';
@@ -32,6 +34,43 @@ enum MapStyleType {
   openmapVnSatellite,// OpenMap.vn / NDAMaps (Vệ tinh - satellite-v1)
 }
 
+/// Serializes calls to a rate-limited public API so consecutive requests
+/// *start* at least [minInterval] apart (app-wide). Requests themselves may
+/// overlap; only their start times are spaced.
+///
+/// Nominatim usage policy: max 1 request/second. Overpass shares a small
+/// number of slots per IP, so bursts are spaced the same way.
+class ApiRateLimiter {
+  final Duration minInterval;
+  Future<void> _tail = Future<void>.value();
+  DateTime? _lastStart;
+
+  ApiRateLimiter(this.minInterval);
+
+  /// OpenStreetMap Nominatim (search + reverse), >= 1.1 s between requests.
+  static final ApiRateLimiter nominatim = ApiRateLimiter(const Duration(milliseconds: 1100));
+
+  /// Overpass API, >= 1.1 s between requests.
+  static final ApiRateLimiter overpass = ApiRateLimiter(const Duration(milliseconds: 1100));
+
+  Future<T> run<T>(Future<T> Function() request) {
+    final completer = Completer<T>();
+    final slot = _tail.then((_) async {
+      final last = _lastStart;
+      if (last != null) {
+        final wait = minInterval - DateTime.now().difference(last);
+        if (wait > Duration.zero) await Future<void>.delayed(wait);
+      }
+      _lastStart = DateTime.now();
+    });
+    _tail = slot.catchError((Object _) {});
+    slot.then((_) {
+      Future<T>.sync(request).then(completer.complete, onError: completer.completeError);
+    }, onError: completer.completeError);
+    return completer.future;
+  }
+}
+
 class GoongService {
   static final GoongService _instance = GoongService._internal();
   factory GoongService() => _instance;
@@ -47,7 +86,31 @@ class GoongService {
   }
 
   void setActiveEngine(MapEngineProvider engine) {
+    if (engine != activeEngine) _reverseGeocodeCache.clear();
     activeEngine = engine;
+  }
+
+  /// In-memory reverse-geocode cache keyed by coordinates rounded to 4
+  /// decimals (~11 m). Bounded LRU; only network results are cached.
+  static const int _reverseCacheMax = 512;
+  final LinkedHashMap<String, String> _reverseGeocodeCache = LinkedHashMap<String, String>();
+
+  static String _reverseCacheKey(double lat, double lng) =>
+      '${lat.toStringAsFixed(4)},${lng.toStringAsFixed(4)}';
+
+  String? _cachedReverse(String key) {
+    final hit = _reverseGeocodeCache.remove(key);
+    if (hit != null) _reverseGeocodeCache[key] = hit; // refresh LRU position
+    return hit;
+  }
+
+  String _storeReverse(String key, String value) {
+    _reverseGeocodeCache.remove(key);
+    _reverseGeocodeCache[key] = value;
+    while (_reverseGeocodeCache.length > _reverseCacheMax) {
+      _reverseGeocodeCache.remove(_reverseGeocodeCache.keys.first);
+    }
+    return value;
   }
 
   /// Backward compatibility helper
@@ -110,11 +173,15 @@ class GoongService {
       return 'Toạ độ: ${lat.toStringAsFixed(4)}, ${lng.toStringAsFixed(4)} ($province)';
     }
 
+    final cacheKey = _reverseCacheKey(lat, lng);
+    final cached = _cachedReverse(cacheKey);
+    if (cached != null) return cached;
+
     // 2. If OpenMap.vn / NDAMaps active:
     if (activeEngine == MapEngineProvider.openmap) {
       final openmapAddr = await OpenMapService().reverseGeocode(lat, lng);
       if (openmapAddr != null && openmapAddr.isNotEmpty) {
-        return openmapAddr;
+        return _storeReverse(cacheKey, openmapAddr);
       }
     }
 
@@ -130,7 +197,7 @@ class GoongService {
           if (data['results'] != null && (data['results'] as List).isNotEmpty) {
             final formatted = data['results'][0]['formatted_address'] as String?;
             if (formatted != null && formatted.isNotEmpty) {
-              return formatted;
+              return _storeReverse(cacheKey, formatted);
             }
           }
         }
@@ -141,25 +208,29 @@ class GoongService {
     if (OpenMapService().apiKey.isNotEmpty) {
       final openmapAddr = await OpenMapService().reverseGeocode(lat, lng);
       if (openmapAddr != null && openmapAddr.isNotEmpty) {
-        return openmapAddr;
+        return _storeReverse(cacheKey, openmapAddr);
       }
     }
 
-    // 5. OpenStreetMap Nominatim reverse geocode (compliant User-Agent)
+    // 5. OpenStreetMap Nominatim reverse geocode (compliant User-Agent),
+    // globally throttled to respect the 1 request/second usage policy
+    // (photo import may reverse-geocode hundreds of photos in a row).
     try {
       final url = Uri.parse(
         'https://nominatim.openstreetmap.org/reverse?format=json&lat=$lat&lon=$lng&zoom=18&addressdetails=1',
       );
-      final response = await http.get(
-        url,
-        headers: {
-          'User-Agent': 'BanDoHanhTrinhApp/1.0 (Android; trluc.top)',
-        },
-      ).timeout(const Duration(seconds: 4));
+      final response = await ApiRateLimiter.nominatim.run(
+        () => http.get(
+          url,
+          headers: {
+            'User-Agent': 'BanDoHanhTrinhApp/1.0 (Android; trluc.top)',
+          },
+        ).timeout(const Duration(seconds: 4)),
+      );
       if (response.statusCode == 200) {
         final data = json.decode(utf8.decode(response.bodyBytes));
         final name = data['display_name'] as String?;
-        if (name != null && name.isNotEmpty) return name;
+        if (name != null && name.isNotEmpty) return _storeReverse(cacheKey, name);
       }
     } catch (_) {}
 

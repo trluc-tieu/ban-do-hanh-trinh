@@ -24,6 +24,33 @@ class _PhotoDiscoveryScreenState extends State<PhotoDiscoveryScreen> {
   String _statusMessage = '';
   String _selectedProvinceFilter = 'Tất cả';
 
+  /// This screen lives in the main IndexedStack and is built at app start even
+  /// while offstage; heavy work (province matching, folder clustering,
+  /// thumbnail decoding) is deferred until the tab is first shown.
+  bool _hasBeenVisible = false;
+
+  // Memoized derived data, recomputed only when the photo set or filter changes
+  // (TripProvider notifies often and returns a fresh list each time).
+  int? _derivedSignature;
+  String? _derivedFilter;
+  List<Waypoint> _filteredPhotos = const [];
+  Set<String> _availableProvinces = const {'Tất cả'};
+  List<PhotoFolderCluster> _folders = const [];
+
+  void _updateDerivedData(List<Waypoint> allPhotos) {
+    final signature = Object.hashAll(allPhotos.map(
+      (w) => Object.hash(w.id, w.name, w.note, w.latitude, w.longitude, w.timestamp, w.photoPath),
+    ));
+    if (signature == _derivedSignature && _derivedFilter == _selectedProvinceFilter) {
+      return;
+    }
+    _derivedSignature = signature;
+    _derivedFilter = _selectedProvinceFilter;
+    _filteredPhotos = _filterWaypoints(allPhotos);
+    _availableProvinces = _extractProvinces(allPhotos);
+    _folders = PhotoDiscoveryService.groupPhotosIntoFolders(_filteredPhotos);
+  }
+
   Future<void> _handlePickOriginalFiles() async {
     setState(() {
       _isProcessing = true;
@@ -35,6 +62,7 @@ class _PhotoDiscoveryScreenState extends State<PhotoDiscoveryScreen> {
       if (mounted) {
         final tripProvider = Provider.of<TripProvider>(context, listen: false);
         await tripProvider.refreshAll();
+        if (!mounted) return;
 
         String msg;
         if (result.totalSelected == 0) {
@@ -86,6 +114,7 @@ class _PhotoDiscoveryScreenState extends State<PhotoDiscoveryScreen> {
       if (mounted) {
         final tripProvider = Provider.of<TripProvider>(context, listen: false);
         await tripProvider.refreshAll();
+        if (!mounted) return;
 
         String msg;
         if (result.totalSelected == 0) {
@@ -137,6 +166,7 @@ class _PhotoDiscoveryScreenState extends State<PhotoDiscoveryScreen> {
       if (mounted) {
         final tripProvider = Provider.of<TripProvider>(context, listen: false);
         await tripProvider.refreshAll();
+        if (!mounted) return;
 
         String msg;
         if (result.totalSelected == 0) {
@@ -207,11 +237,21 @@ class _PhotoDiscoveryScreenState extends State<PhotoDiscoveryScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Visibility.of depends on the IndexedStack scope, so this rebuilds when
+    // the tab gets selected. Outside an IndexedStack it is always true.
+    if (!_hasBeenVisible) {
+      if (!Visibility.of(context)) {
+        return const SizedBox.shrink();
+      }
+      _hasBeenVisible = true;
+    }
+
     final tripProvider = Provider.of<TripProvider>(context);
     final allPhotos = tripProvider.photoWaypoints;
-    final filteredPhotos = _filterWaypoints(allPhotos);
-    final availableProvinces = _extractProvinces(allPhotos);
-    final folders = PhotoDiscoveryService.groupPhotosIntoFolders(filteredPhotos);
+    _updateDerivedData(allPhotos);
+    final filteredPhotos = _filteredPhotos;
+    final availableProvinces = _availableProvinces;
+    final folders = _folders;
 
     return Scaffold(
       appBar: AppBar(
@@ -707,6 +747,8 @@ class _PhotoDiscoveryScreenState extends State<PhotoDiscoveryScreen> {
     if (exists) {
       return Image.file(
         file,
+        // Decode thumbnails small: full-res 50-200MP photos are 200-800 MB each.
+        cacheWidth: 400,
         fit: BoxFit.cover,
         width: double.infinity,
         height: double.infinity,
@@ -917,6 +959,7 @@ class _PhotoDiscoveryScreenState extends State<PhotoDiscoveryScreen> {
                   borderRadius: BorderRadius.circular(16),
                   child: Image.file(
                     file,
+                    cacheWidth: 1080,
                     height: 220,
                     width: double.infinity,
                     fit: BoxFit.cover,
@@ -1020,6 +1063,7 @@ class _PhotoDiscoveryScreenState extends State<PhotoDiscoveryScreen> {
                     onPressed: () async {
                       Navigator.pop(ctx);
                       await tripProvider.deleteWaypoint(wp.id);
+                      await _photoService.deleteStoredPhotoIfOwned(wp.photoPath);
                       if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(

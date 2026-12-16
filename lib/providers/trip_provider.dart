@@ -152,21 +152,36 @@ class TripProvider with ChangeNotifier {
     refreshAll();
   }
 
+  /// Incremented on every [refreshAll]; a slower, older refresh must not
+  /// overwrite the results of a newer one (the summary runs on an isolate).
+  int _refreshGeneration = 0;
+
   Future<void> refreshAll() async {
+    final generation = ++_refreshGeneration;
     _isLoading = true;
     notifyListeners();
 
-    await loadTrips();
-    await loadExplorationData();
-    await _recomputeExplorationMetrics();
-    await loadMonthlyStats(_selectedYear, _selectedMonth);
-
-    _isLoading = false;
-    notifyListeners();
+    try {
+      await loadTrips();
+      await loadExplorationData();
+      await _recomputeExplorationMetrics(generation);
+      if (generation != _refreshGeneration) return;
+      await loadMonthlyStats(_selectedYear, _selectedMonth);
+    } catch (e) {
+      debugPrint('TripProvider.refreshAll failed: $e');
+    } finally {
+      if (generation == _refreshGeneration) {
+        _isLoading = false;
+        notifyListeners();
+      }
+    }
   }
 
-  Future<void> _recomputeExplorationMetrics() async {
-    final summary = ExplorationCalculator.computeSummary(_trips, _allExplorationRoutes);
+  Future<void> _recomputeExplorationMetrics(int generation) async {
+    final trips = _trips;
+    final summary = await ExplorationCalculator.computeSummaryAsync(trips, _allExplorationRoutes);
+    // A newer refresh replaced the data meanwhile: drop this stale result.
+    if (generation != _refreshGeneration || !identical(trips, _trips)) return;
     _uniqueExploredKm = summary.totalUniqueExploredMeters / 1000.0;
     _rebuildProvinceAggregates(summary);
 
